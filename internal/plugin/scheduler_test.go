@@ -255,7 +255,7 @@ func TestSchedulerUsesConfiguredStrategies(t *testing.T) {
 		if strategy == "weighted-round-robin" {
 			want = "b"
 		}
-		got := scheduler.pick("key", "pool", "", []SchedulerAuthCandidate{{ID: "a", Priority: 10, Attributes: map[string]string{"weight": "0"}}, {ID: "b"}}, time.Now())
+		got := scheduler.pick("key", "pool", nil, []SchedulerAuthCandidate{{ID: "a", Priority: 10, Attributes: map[string]string{"weight": "0"}}, {ID: "b"}}, time.Now())
 		if got != want {
 			t.Fatalf("%s: zero-weight priority picked %q, want %q", strategy, got, want)
 		}
@@ -270,33 +270,33 @@ func TestSubsetSchedulerKeepsAPIKeysAndTemporaryCandidateChangesIndependent(t *t
 		{ID: "a", Attributes: map[string]string{"weight": "1"}},
 		{ID: "b", Attributes: map[string]string{"weight": "1"}},
 	}
-	firstA := scheduler.pick("key-a", "pool", "", candidates, now)
-	firstB := scheduler.pick("key-b", "pool", "", candidates, now)
+	firstA := scheduler.pick("key-a", "pool", nil, candidates, now)
+	firstB := scheduler.pick("key-b", "pool", nil, candidates, now)
 	if firstA != "a" || firstB != "a" {
 		t.Fatalf("first picks key-a=%q key-b=%q, want independent pools", firstA, firstB)
 	}
-	if picked := scheduler.pick("key-a", "pool", "", candidates[1:], now); picked != "b" {
+	if picked := scheduler.pick("key-a", "pool", nil, candidates[1:], now); picked != "b" {
 		t.Fatalf("temporary subset pick=%q", picked)
 	}
-	if picked := scheduler.pick("key-a", "pool", "", candidates, now); picked != "b" {
+	if picked := scheduler.pick("key-a", "pool", nil, candidates, now); picked != "b" {
 		t.Fatalf("restored candidate pick=%q, want preserved smooth scores", picked)
 	}
-	if picked := scheduler.pick("key-b", "pool", "", candidates, now); picked != "b" {
+	if picked := scheduler.pick("key-b", "pool", nil, candidates, now); picked != "b" {
 		t.Fatalf("key-b second pick=%q, key-a must not advance it", picked)
 	}
-	if picked := scheduler.pick("key-a", "pool", "", candidates, now); picked != "a" {
+	if picked := scheduler.pick("key-a", "pool", nil, candidates, now); picked != "a" {
 		t.Fatalf("key-a third pick=%q", picked)
 	}
 	scheduler.prune(map[string]struct{}{"key-a": {}})
-	if picked := scheduler.pick("key-a", "pool", "", candidates, now); picked != "b" {
+	if picked := scheduler.pick("key-a", "pool", nil, candidates, now); picked != "b" {
 		t.Fatalf("retained key pick=%q", picked)
 	}
-	if picked := scheduler.pick("key-b", "pool", "", candidates, now); picked != "a" {
+	if picked := scheduler.pick("key-b", "pool", nil, candidates, now); picked != "a" {
 		t.Fatalf("pruned key pick=%q", picked)
 	}
 	// Prune both score maps even when repeated weight changes reset Current.
 	for i := 0; i < maxCredentialsPerPool+3; i++ {
-		scheduler.pick("key-a", "weights", "", []SchedulerAuthCandidate{
+		scheduler.pick("key-a", "weights", nil, []SchedulerAuthCandidate{
 			{ID: "a", Attributes: map[string]string{"weight": fmt.Sprint(1 + i%2)}},
 			{ID: fmt.Sprintf("rotating-%d", i)},
 		}, now)
@@ -306,11 +306,11 @@ func TestSubsetSchedulerKeepsAPIKeysAndTemporaryCandidateChangesIndependent(t *t
 	}
 	// Pool eviction must preserve progress for recently used models.
 	scheduler.configure(billing.RoutingConfig{Strategy: "round-robin", SessionAffinityTTL: "1h"}, true)
-	scheduler.pick("key-a", "active", "", candidates, now)
+	scheduler.pick("key-a", "active", nil, candidates, now)
 	for i := 0; i < maxPoolsPerKey; i++ {
-		scheduler.pick("key-a", fmt.Sprintf("pool-%d", i), "", candidates, now.Add(time.Duration(i)*time.Second))
+		scheduler.pick("key-a", fmt.Sprintf("pool-%d", i), nil, candidates, now.Add(time.Duration(i)*time.Second))
 		if i == maxPoolsPerKey-2 {
-			scheduler.pick("key-a", "active", "", candidates, now.Add(time.Duration(i)*time.Second))
+			scheduler.pick("key-a", "active", nil, candidates, now.Add(time.Duration(i)*time.Second))
 		}
 	}
 	if len(scheduler.keys["key-a"]) != maxPoolsPerKey || scheduler.keys["key-a"]["active"] == nil || scheduler.keys["key-a"]["pool-0"] != nil {
@@ -384,16 +384,83 @@ func TestSchedulerSessionAffinity(t *testing.T) {
 		{"idle expiry reselects", "key-a", "ttl", "session", equal, 32, "b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := scheduler.pick(tc.scope, tc.pool, tc.session, tc.candidates, now.Add(time.Duration(tc.seconds)*time.Second)); got != tc.want {
+			metadata := map[string]any{"canonical_session_id": tc.session}
+			if got := scheduler.pick(tc.scope, tc.pool, metadata, tc.candidates, now.Add(time.Duration(tc.seconds)*time.Second)); got != tc.want {
 				t.Fatalf("picked %q, want %q", got, tc.want)
 			}
 		})
 	}
-	scheduler.pick("key-b", "pool", "session", equal, now.Add(33*time.Second))
+	scheduler.pick("key-b", "pool", map[string]any{"canonical_session_id": "session"}, equal, now.Add(33*time.Second))
 	scheduler.prune(map[string]struct{}{"key-a": {}})
 	for key := range scheduler.sessions {
 		if key.Scope != "key-a" {
 			t.Fatal("removed caller retained a session binding")
+		}
+	}
+}
+
+func TestSchedulerParentSessionAffinity(t *testing.T) {
+	app, scope := configuredRoutingApp(t, billing.RouteRule{
+		CredentialIDs: []string{billing.CredentialFingerprint("a"), billing.CredentialFingerprint("b")},
+	})
+	app.SetHostCaller(routingTestHost("a", "b"))
+	app.scheduler.configure(billing.RoutingConfig{Strategy: "round-robin", SessionAffinity: true, SessionAffinityTTL: "1h"}, true)
+	both := []SchedulerAuthCandidate{{ID: "a"}, {ID: "b"}}
+	for _, tc := range []struct {
+		name, session, parent string
+		candidates            []SchedulerAuthCandidate
+		want                  string
+	}{
+		{"bind parent", "parent", "", both, "a"},
+		{"fork inherits", "fork", "parent", both, "a"},
+		{"fork stays bound without parent metadata", "fork", "", both, "a"},
+		{"subagent inherits", "agent", "parent", both, "a"},
+		{"inheritance preserves rotation", "other", "", both, "b"},
+		{"child fails over", "fork", "parent", both[1:], "b"},
+		{"child binding wins after recovery", "fork", "parent", both, "b"},
+		{"parent stays independent", "parent", "", both, "a"},
+		{"new child cannot use unavailable parent", "another", "parent", both[1:], "b"},
+		{"unavailable parent was not evicted", "parent", "", []SchedulerAuthCandidate{{ID: "a"}, {ID: "b", Priority: 10}}, "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := schedulerRequest(scope, tc.candidates...)
+			req.Options.Metadata["canonical_session_id"] = tc.session
+			if tc.parent != "" {
+				req.Options.Metadata["parent_session_id"] = tc.parent
+			}
+			raw, err := app.HandleMethod(MethodSchedulerPick, mustMarshal(t, req))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result SchedulerPickResponse
+			decodeResult(t, raw, &result)
+			if !result.Handled || result.AuthID != tc.want {
+				t.Fatalf("picked %q, want %q", result.AuthID, tc.want)
+			}
+		})
+	}
+}
+
+func TestSchedulerParentBindingScopeAndExpiry(t *testing.T) {
+	var scheduler subsetScheduler
+	scheduler.configure(billing.RoutingConfig{Strategy: "round-robin", SessionAffinity: true, SessionAffinityTTL: "10s"}, true)
+	now := time.Now()
+	candidates := []SchedulerAuthCandidate{{ID: "a"}, {ID: "b", Priority: 1}}
+	scheduler.pick("key", "pool", map[string]any{"canonical_session_id": "parent"}, candidates[:1], now)
+	for _, tc := range []struct {
+		scope, pool, child string
+		seconds            int
+		want               string
+	}{
+		{"other", "pool", "child", 1, "b"},
+		{"key", "other", "child", 2, "b"},
+		{"key", "pool", "child", 9, "a"},
+		{"key", "pool", "sibling", 10, "b"}, // Inheriting did not extend the parent's TTL.
+		{"key", "pool", "child", 11, "a"},   // The child's own binding is still live.
+	} {
+		metadata := map[string]any{"canonical_session_id": tc.child, "parent_session_id": "parent"}
+		if got := scheduler.pick(tc.scope, tc.pool, metadata, candidates, now.Add(time.Duration(tc.seconds)*time.Second)); got != tc.want {
+			t.Fatalf("%+v: picked %q", tc, got)
 		}
 	}
 }
