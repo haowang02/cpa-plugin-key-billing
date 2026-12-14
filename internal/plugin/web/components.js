@@ -191,6 +191,7 @@ for (const id of [
 const LUCIDE_ICONS = {
   type: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-type"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" x2="15" y1="20" y2="20"/><line x1="12" x2="12" y1="4" y2="20"/></svg>`,
   image: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-image"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>`,
+  "audio-lines": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-audio-lines"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></svg>`,
 
   "info": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>`,
   "pencil": `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.5z"/><path d="m15 5 4 4"/></svg>`,
@@ -481,20 +482,22 @@ function renderDataPending(target, sources, message = m("ui.loading"), className
   return true;
 }
 
-function modalityIcon(image) {
-  const label = m(image ? "ui.image" : "ui.text");
-  return el(
-    "span",
-    { class: "modality-icon muted", role: "img", "aria-label": label, "data-tip": label },
-    actionIcon(image ? "image" : "type")
-  );
+const MODALITY_META = {
+  text: { icon: "type", label: m("ui.text") },
+  image: { icon: "image", label: m("ui.image") },
+  audio: { icon: "audio-lines", label: m("ui.audio") }
+};
+
+function modalityIcon(modality) {
+  const { icon, label } = MODALITY_META[modality];
+  return el("span", { class: "modality-icon muted", role: "img", "aria-label": label, "data-tip": label }, actionIcon(icon));
 }
 
-function modalityPair(text, image) {
+function modalityParts(parts) {
   return el(
     "span",
     { class: "modality-pair" },
-    text != null ? el("span", { class: "modality-part" }, modalityIcon(false), text) : null,
-    image != null ? el("span", { class: "modality-part" }, modalityIcon(true), image) : null
+    parts.filter(([, value]) => value != null)
+      .map(([modality, value]) => el("span", { class: "modality-part" }, modalityIcon(modality), value))
   );
 }

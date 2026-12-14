@@ -286,6 +286,15 @@
         <label class="field"><span data-i18n="ui.image_cache_read_1m_tokens">Image cache read&thinsp;/&thinsp;1M tokens</span><input id="price-image-cr" type="number" step="any" min="0" data-i18n-placeholder="ui.same_as_text" placeholder="Same as text" /></label>
         <label class="field"><span data-i18n="ui.image_output_1m_tokens">Image output&thinsp;/&thinsp;1M tokens</span><input id="price-image-out" type="number" step="any" min="0" data-i18n-placeholder="ui.same_as_text" placeholder="Same as text" /></label>
       </div></div>
+      <label class="switch-field"> <input id="price-audio" type="checkbox" /> <span data-i18n="ui.separate_audio_token_pricing">Separate audio token pricing</span> </label>
+      <div id="price-audio-fields" class="tier-fields hidden">
+        <div class="price-fields">
+          <label class="field"><span data-i18n="ui.audio_input_1m_tokens">Audio input&thinsp;/&thinsp;1M tokens</span><input id="price-audio-in" type="number" step="any" min="0" data-i18n-placeholder="ui.same_as_text" placeholder="Same as text" /></label>
+          <label class="field"><span data-i18n="ui.audio_cache_read_1m_tokens">Audio cache read&thinsp;/&thinsp;1M tokens</span><input id="price-audio-cr" type="number" step="any" min="0" data-i18n-placeholder="ui.same_as_text" placeholder="Same as text" /></label>
+          <label class="field"><span data-i18n="ui.audio_output_1m_tokens">Audio output&thinsp;/&thinsp;1M tokens</span><input id="price-audio-out" type="number" step="any" min="0" data-i18n-placeholder="ui.same_as_text" placeholder="Same as text" /></label>
+        </div>
+        <p class="muted small price-modality-note" data-i18n="ui.audio_pricing_hint">Leave a field blank to inherit its rate or enter 0 for free usage. If CPA omits audio details, the input, cache read or output rate applies.</p>
+      </div>
       <label class="switch-field"> <input id="price-tiered" type="checkbox" /> <span data-i18n="ui.enable_long_context_tiered_pricing">Enable long-context tiered pricing</span> </label>
       <div id="price-tier-fields" class="tier-fields hidden">
         <div class="price-fields">

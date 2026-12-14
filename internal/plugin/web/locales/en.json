@@ -814,5 +814,17 @@
   "ui.same_as_text": "Same as text",
   "ui.image_input_1m_tokens": "Image input / 1M tokens",
   "ui.image_cache_read_1m_tokens": "Image cache read / 1M tokens",
-  "ui.image_output_1m_tokens": "Image output / 1M tokens"
+  "ui.image_output_1m_tokens": "Image output / 1M tokens",
+  "ui.image_input_value": "Image input: {v0}",
+  "ui.image_cache_read_value": "Image cache read: {v0}",
+  "ui.image_output_value": "Image output: {v0}",
+  "ui.audio": "Audio",
+  "ui.audio_input_value": "Audio input: {v0}",
+  "ui.audio_cache_read_value": "Audio cache read: {v0}",
+  "ui.audio_output_value": "Audio output: {v0}",
+  "ui.separate_audio_token_pricing": "Separate audio token pricing",
+  "ui.audio_input_1m_tokens": "Audio input / 1M tokens",
+  "ui.audio_cache_read_1m_tokens": "Audio cache read / 1M tokens",
+  "ui.audio_output_1m_tokens": "Audio output / 1M tokens",
+  "ui.audio_pricing_hint": "Leave a field blank to inherit its rate or enter 0 for free usage. If CPA omits audio details, the input, cache read or output rate applies."
 }

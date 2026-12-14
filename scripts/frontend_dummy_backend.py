@@ -1161,27 +1161,37 @@ PRICES = [
 ]
 
 def make_cost(uncached, cache_read, cache_write, output, rates, tiered=False, long_context=False,
-              multiplier=1, currency="USD", *, image_tokens=None, cache_ttl=None):
+              multiplier=1, currency="USD", *, image_tokens=None, audio_tokens=None, cache_ttl=None):
     input_price, read_price, write_price, output_price = (rate * multiplier for rate in rates)
     image_input, image_read, image_output = image_tokens or (0, 0, 0)
+    audio_input, audio_read, audio_output = audio_tokens or (0, 0, 0)
     five, hour = cache_ttl or (0, 0)
     image_input_price, image_read_price, image_output_price = (rate * multiplier for rate in (8, 2, 30))
+    audio_input_price, audio_read_price, audio_output_price = (rate * multiplier for rate in (40, 10, 80))
     parts = {
-        "uncached_input": ((uncached - image_input) * input_price + image_input * image_input_price) / 1_000_000,
-        "cache_read": ((cache_read - image_read) * read_price + image_read * image_read_price) / 1_000_000,
+        "uncached_input": ((uncached - image_input - audio_input) * input_price + image_input * image_input_price + audio_input * audio_input_price) / 1_000_000,
+        "cache_read": ((cache_read - image_read - audio_read) * read_price + image_read * image_read_price + audio_read * audio_read_price) / 1_000_000,
         "cache_write": ((cache_write - hour) * write_price + hour * write_price * 1.6) / 1_000_000,
-        "output": ((output - image_output) * output_price + image_output * image_output_price) / 1_000_000,
+        "output": ((output - image_output - audio_output) * output_price + image_output * image_output_price + audio_output * audio_output_price) / 1_000_000,
     }
     details = {}
-    if image_tokens is not None:
-        for name, count, rate in (
+    for reported, items in (
+        (image_tokens, (
             ("image_input", image_input, image_input_price),
             ("image_cache_read", image_read, image_read_price),
             ("image_output", image_output, image_output_price),
-        ):
-            details[name + "_tokens"] = count
-            details[name] = count * rate / 1_000_000
-            details["applied_" + name + "_per_1m"] = rate
+        )),
+        (audio_tokens, (
+            ("audio_input", audio_input, audio_input_price),
+            ("audio_cache_read", audio_read, audio_read_price),
+            ("audio_output", audio_output, audio_output_price),
+        )),
+    ):
+        if reported is not None:
+            for name, count, rate in items:
+                details[name + "_tokens"] = count
+                details[name] = count * rate / 1_000_000
+                details["applied_" + name + "_per_1m"] = rate
     if cache_ttl is not None:
         details.update(cache_write_5m_tokens=five, cache_write_1h_tokens=hour,
                        cache_write_1h=hour * write_price * 1.6 / 1_000_000,
@@ -1230,6 +1240,7 @@ def event_sample(
     auth_index="",
     currency="USD",
     image_tokens=None,
+    audio_tokens=None,
     cache_ttl=None,
 ):
     uncached, cache_read, cache_write, output = tokens
@@ -1264,6 +1275,7 @@ def event_sample(
             multiplier if not failed else 1,
             currency,
             image_tokens=image_tokens,
+            audio_tokens=audio_tokens,
             cache_ttl=cache_ttl,
         ),
         "reasoning_tokens": 0 if failed else reasoning_tokens,
@@ -1273,7 +1285,7 @@ def event_sample(
 # Numeric usage and timing values are sampled from a real export. All identities
 # below are synthetic and intentionally unrelated to the source records.
 SUCCESS_EVENT_SAMPLES = [
-    event_sample(0, "codex · dev-team@example.com", "codex", "gpt-image-2", "CodexExecutor", "", "auto", 43679, 43476, 0, (80, 0, 0, 1056), (5, 1.25, 5, 30), image_tokens=(50, 0, 1056), auth_index="auth-demo-codex-plus"),
+    event_sample(0, "codex · dev-team@example.com", "codex", "gpt-image-2", "CodexExecutor", "", "auto", 43679, 43476, 0, (100, 40, 0, 1200), (5, 1.25, 5, 30), image_tokens=(50, 10, 1056), audio_tokens=(20, 15, 100), auth_index="auth-demo-codex-plus"),
     event_sample(0, "codex · dev-team@example.com", "codex", "gpt-image-2", "CodexExecutor", "", "auto", 3000, 2000, 0, (80, 40, 0, 50), (5, 1.25, 5, 30), image_tokens=(40, 30, 50), auth_index="auth-demo-codex-plus"),
     event_sample(0, "codex · dev-team@example.com", "codex", "gpt-image-2", "CodexExecutor", "", "auto", 3000, 2000, 0, (80, 0, 0, 50), (5, 1.25, 5, 30), image_tokens=(0, 0, 50), auth_index="auth-demo-codex-plus"),
     event_sample(0, "claude · platform@example.com", "claude", "claude-sonnet-5-5", "ClaudeExecutor", "", "auto", 2000, 500, 0, (80, 32, 16, 8), (3, .3, 3.75, 15), cache_ttl=(16, 0), auth_index="auth-demo-claude"),
@@ -1997,6 +2009,14 @@ PRICES.extend([
         "model_id": "gpt-image-2.5", "image_input_per_1m": 8, "image_cache_read_per_1m": 2, "image_output_per_1m": 30, "lab": OPENAI_LAB, "source": "builtin", "currency": "USD",
         "input_per_1m": 5, "output_per_1m": 30, "cache_read_per_1m": 1.25, "in_models": True,
     },
+    {
+        "model_id": "gpt-audio-2", "audio_input_per_1m": 40, "audio_cache_read_per_1m": 10, "audio_output_per_1m": 80, "lab": OPENAI_LAB, "source": "custom", "currency": "USD",
+        "input_per_1m": 2.5, "output_per_1m": 10, "cache_read_per_1m": 1.25, "in_models": True,
+    },
+    {
+        "model_id": "demo-audio-reference", "audio_input_per_1m": 1, "audio_output_per_1m": 12, "lab": GOOGLE_LAB, "source": "reference", "currency": "USD",
+        "input_per_1m": 0.5, "output_per_1m": 3, "cache_read_per_1m": 0.05, "in_models": True,
+    },
 ])
 REFERENCE_PRICES = {
     price["model_id"]: dict(price)
@@ -2454,6 +2474,7 @@ class Handler(BaseHTTPRequestHandler):
                 row = {"in_models": False}
                 PRICES.append(row)
             row.update(body)
+            row["long_context"] = body.get("long_context")
             row["source"] = "custom"
             self.send_json(200, {"price": row})
         elif route == ("DELETE", f"{API_BASE}/prices"):
@@ -2465,10 +2486,13 @@ class Handler(BaseHTTPRequestHandler):
             if not row["in_models"]:
                 PRICES.remove(row)
             else:
-                row.update(REFERENCE_PRICES.get(model) or {
+                row.update({
                     "source": "none", "input_per_1m": 0, "output_per_1m": 0,
                     "cache_read_per_1m": None, "cache_write_per_1m": None,
+                    "image_input_per_1m": None, "image_cache_read_per_1m": None, "image_output_per_1m": None,
+                    "audio_input_per_1m": None, "audio_cache_read_per_1m": None, "audio_output_per_1m": None,
                     "long_context": None,
+                    **REFERENCE_PRICES.get(model, {}),
                 })
             self.send_json(200, {"deleted": model})
         elif route in {("POST", f"{API_BASE}/keys/reset"), ("POST", f"{API_BASE}/plans/reset")}:

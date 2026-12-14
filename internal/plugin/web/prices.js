@@ -63,10 +63,27 @@ const PRICE_FIELDS = [
   ["cache_write_per_1m", "ui.cache_write"]
 ];
 
-const IMAGE_PRICE_FIELDS = [
-  ["image_input_per_1m", "price-image-in"],
-  ["image_cache_read_per_1m", "price-image-cr"],
-  ["image_output_per_1m", "price-image-out"]
+const MODALITY_PRICE_GROUPS = [
+  {
+    toggle: "price-images",
+    container: "price-image-fields",
+    rateFields: IMAGE_RATE_FIELDS,
+    fields: [
+      ["image_input_per_1m", "price-image-in"],
+      ["image_cache_read_per_1m", "price-image-cr"],
+      ["image_output_per_1m", "price-image-out"]
+    ]
+  },
+  {
+    toggle: "price-audio",
+    container: "price-audio-fields",
+    rateFields: AUDIO_RATE_FIELDS,
+    fields: [
+      ["audio_input_per_1m", "price-audio-in"],
+      ["audio_cache_read_per_1m", "price-audio-cr"],
+      ["audio_output_per_1m", "price-audio-out"]
+    ]
+  }
 ];
 
 function longContextPrices(row) {
@@ -203,9 +220,11 @@ function fillPriceFields(row) {
   $("price-out").value = row.output_per_1m ?? 0;
   $("price-cr").value = row.cache_read_per_1m ?? "";
   $("price-cw").value = row.cache_write_per_1m ?? "";
-  $("price-images").checked = pricesImagesSeparately(row);
-  for (const [field, id] of IMAGE_PRICE_FIELDS) $(id).value = row[field] ?? "";
-  syncPriceImageFields();
+  for (const group of MODALITY_PRICE_GROUPS) {
+    $(group.toggle).checked = pricesModalitySeparately(row, group.rateFields);
+    for (const [field, id] of group.fields) $(id).value = row[field] ?? "";
+    syncPriceModalityFields(group);
+  }
   const tier = row.long_context;
   $("price-tiered").checked = !!tier;
   $("price-tier-threshold").value = tier?.threshold_input_tokens ?? 272000;
@@ -219,12 +238,16 @@ function fillPriceFields(row) {
 function referencePriceText(row) {
   const usd = (value) => money(value, "USD");
   const prices = [m("ui.input_value", { v0: usd(row.input_per_1m) }), m("ui.output_value", { v0: usd(row.output_per_1m) })];
-  if (row.cache_read_per_1m !== null && row.cache_read_per_1m !== undefined) {
-    prices.push(m("ui.cache_read_value", { v0: usd(row.cache_read_per_1m) }));
-  }
-  if (row.cache_write_per_1m !== null && row.cache_write_per_1m !== undefined) {
-    prices.push(m("ui.cache_write_value", { v0: usd(row.cache_write_per_1m) }));
-  }
+  for (const [field, key] of [
+    ["cache_read_per_1m", "ui.cache_read_value"],
+    ["cache_write_per_1m", "ui.cache_write_value"],
+    ["image_input_per_1m", "ui.image_input_value"],
+    ["image_cache_read_per_1m", "ui.image_cache_read_value"],
+    ["image_output_per_1m", "ui.image_output_value"],
+    ["audio_input_per_1m", "ui.audio_input_value"],
+    ["audio_cache_read_per_1m", "ui.audio_cache_read_value"],
+    ["audio_output_per_1m", "ui.audio_output_value"]
+  ]) { if (row[field] != null) prices.push(m(key, { v0: usd(row[field]) })); }
   if (row.long_context) {
     prices.push(
       m("ui.value_tier_input_valuevalueoutput_value", {
@@ -238,7 +261,7 @@ function referencePriceText(row) {
   return prices.join(DISPLAY_SEPARATOR);
 }
 
-function syncPriceImageFields() { $("price-image-fields").classList.toggle("hidden", !$("price-images").checked); }
+function syncPriceModalityFields(group) { $(group.container).classList.toggle("hidden", !$(group.toggle).checked); }
 
 function syncPriceTierFields() { $("price-tier-fields").classList.toggle("hidden", !$("price-tiered").checked); }
 
@@ -317,7 +340,7 @@ $("price-reference-search").addEventListener("input", () => {
     searchPriceReferences();
   }, 180);
 });
-$("price-images").addEventListener("change", syncPriceImageFields);
+for (const group of MODALITY_PRICE_GROUPS) $(group.toggle).addEventListener("change", () => syncPriceModalityFields(group));
 $("price-tiered").addEventListener("change", syncPriceTierFields);
 $("price-dialog").addEventListener("close", () => {
   clearTimeout(priceReferenceTimer);
@@ -346,7 +369,9 @@ $("price-save").onclick = () =>
       cache_read_per_1m: priceNumber("price-cr", null),
       cache_write_per_1m: priceNumber("price-cw", null)
     };
-    for (const [field, id] of IMAGE_PRICE_FIELDS) price[field] = $("price-images").checked ? priceNumber(id, null) : null;
+    for (const group of MODALITY_PRICE_GROUPS) {
+      for (const [field, id] of group.fields) price[field] = $(group.toggle).checked ? priceNumber(id, null) : null;
+    }
     if ($("price-tiered").checked) {
       const threshold = priceNumber("price-tier-threshold");
       if (!Number.isSafeInteger(threshold) || threshold <= 0)

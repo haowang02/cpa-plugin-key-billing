@@ -124,7 +124,8 @@ function renderAccountModel(model) {
   const fields = [[m("ui.input"), "input_per_1m"], [m("ui.output"), "output_per_1m"]];
   const longContext = price?.long_context;
   for (const [label, field] of [[m("ui.cache_read"), "cache_read_per_1m"], [m("ui.cache_write"), "cache_write_per_1m"]]) {
-    if (price?.[field] != null || longContext?.[field] != null || price?.[IMAGE_RATE_FIELDS[field]] != null) fields.push([label, field]);
+    if (price?.[field] != null || longContext?.[field] != null || MODALITY_RATE_FIELDS.some(([, fields]) => price?.[fields[field]] != null))
+      fields.push([label, field]);
   }
   const threshold = longContext ? ">" + tokenThreshold(longContext.threshold_input_tokens) : "";
   const priceRows = price

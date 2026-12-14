@@ -38,6 +38,9 @@ const EVENT_CSV_COLUMNS = {
     "image_input_tokens",
     "image_cache_read_tokens",
     "image_output_tokens",
+    "audio_input_tokens",
+    "audio_cache_read_tokens",
+    "audio_output_tokens",
 
     "multiplier",
     "currency",

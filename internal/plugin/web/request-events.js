@@ -70,14 +70,17 @@ const REQUEST_EVENT_COLUMNS = [
     label: m("ui.input"),
     class: "num",
     cell: ({ cost, input, tokens }) =>
-      tokens(input, cost.image_input_tokens == null ? null : cost.image_input_tokens + (cost.image_cache_read_tokens ?? 0))
+      tokens(input, [
+        ["image", modalityInputTokens(cost.image_input_tokens, cost.image_cache_read_tokens)],
+        ["audio", modalityInputTokens(cost.audio_input_tokens, cost.audio_cache_read_tokens)]
+      ])
   },
   {
     id: "cache_read",
     label: m("ui.cache_read"),
     class: "num",
     cell: ({ cost, input, measured, tokens }) => [
-      el("div", {}, tokens(cost.cache_read_tokens, cost.image_cache_read_tokens)),
+      el("div", {}, tokens(cost.cache_read_tokens, [["image", cost.image_cache_read_tokens], ["audio", cost.audio_cache_read_tokens]])),
       measured ? el("div", { class: "muted small" }, cacheReadRate(cost.cache_read_tokens, input)) : null
     ]
   },
@@ -93,7 +96,7 @@ const REQUEST_EVENT_COLUMNS = [
     label: m("ui.output"),
     class: "num",
     cell: ({ entry, cost, measured, tokens }) => [
-      el("div", {}, tokens(cost.billed_output_tokens, cost.image_output_tokens)),
+      el("div", {}, tokens(cost.billed_output_tokens, [["image", cost.image_output_tokens], ["audio", cost.audio_output_tokens]])),
       measured && entry.reasoning_tokens
         ? el("div", { class: "muted small" }, m("ui.reasoning_value", { v0: exactTokens(entry.reasoning_tokens) }))
         : null
@@ -206,7 +209,7 @@ function renderRequestEvents(account = false) {
         measured,
         hasCacheWrite,
         input: requestInputTokens(entry.cost),
-        tokens: (value, image) => (measured ? requestEventTokens(value, image) : "—")
+        tokens: (value, modalities) => (measured ? requestEventTokens(value, modalities) : "—")
       };
       return el("tr", {}, columns.map((column) => el("td", { class: column.class || "" }, column.cell(row))));
     },
@@ -214,10 +217,17 @@ function renderRequestEvents(account = false) {
   });
 }
 
-function requestEventTokens(total, image) {
-  if (image == null || total === 0) return exactTokens(total);
-  const text = total - image;
-  return modalityPair(text ? exactTokens(text) : null, image ? exactTokens(image) : null);
+function modalityInputTokens(uncached, cached) {
+  if (uncached == null && cached == null) return null;
+  return (uncached ?? 0) + (cached ?? 0);
+}
+
+function requestEventTokens(total, modalities = []) {
+  const reported = modalities.filter(([, count]) => count != null);
+  if (!reported.length || total === 0) return exactTokens(total);
+  const text = total - reported.reduce((sum, [, count]) => sum + count, 0);
+  const parts = [["text", text], ...reported].filter(([, count]) => count > 0).map(([modality, count]) => [modality, exactTokens(count)]);
+  return parts.length ? modalityParts(parts) : exactTokens(total);
 }
 
 function requestEventModel({ entry }) {
@@ -391,13 +401,23 @@ function cacheWriteTTL(cost) {
 function renderCostTooltip(cost, hasCacheWrite) {
   const rows = [];
   const buckets = [
-    { name: "uncached_input", tokens: "uncached_input_tokens", rate: "input", image: "image_input" },
-    { name: "cache_read", tokens: "cache_read_tokens", rate: "cache_read", image: "image_cache_read" },
+    {
+      name: "uncached_input",
+      tokens: "uncached_input_tokens",
+      rate: "input",
+      modalities: [["image", "image_input"], ["audio", "audio_input"]]
+    },
+    {
+      name: "cache_read",
+      tokens: "cache_read_tokens",
+      rate: "cache_read",
+      modalities: [["image", "image_cache_read"], ["audio", "audio_cache_read"]]
+    },
     { name: "cache_write", tokens: "cache_write_tokens", rate: "cache_write" },
-    { name: "output", tokens: "billed_output_tokens", rate: "output", image: "image_output" }
+    { name: "output", tokens: "billed_output_tokens", rate: "output", modalities: [["image", "image_output"], ["audio", "audio_output"]] }
   ];
   for (const bucket of buckets) {
-    const { name, tokens, rate, image } = bucket;
+    const { name, tokens, rate, modalities } = bucket;
     const count = cost[tokens], amount = cost[name], unitPrice = cost["applied_" + rate + "_per_1m"];
     const label = m("ui." + name);
     if (name === "cache_write") {
@@ -412,14 +432,23 @@ function renderCostTooltip(cost, hasCacheWrite) {
       if (remainingTokens > 0 || !parts.length) rows.push([label, remainingTokens, unitPrice, remainingAmount]);
       continue;
     }
-    const imageTokens = cost[image + "_tokens"];
-    if (imageTokens == null || count === 0) {
+    const reported = (modalities || []).map(([modality, field]) => ({
+      modality,
+      tokens: cost[field + "_tokens"],
+      rate: cost["applied_" + field + "_per_1m"],
+      amount: cost[field] || 0
+    }))
+      .filter((part) => part.tokens != null);
+    if (!reported.length || count === 0) {
       rows.push([label, count, unitPrice, amount]);
       continue;
     }
-    const textTokens = count - imageTokens;
-    if (textTokens) rows.push([[modalityIcon(false), " ", label], textTokens, unitPrice, amount - cost[image]]);
-    if (imageTokens) rows.push([[modalityIcon(true), " ", label], imageTokens, cost["applied_" + image + "_per_1m"], cost[image]]);
+    const textTokens = count - reported.reduce((sum, part) => sum + part.tokens, 0);
+    const textAmount = unitPrice === 0 ? 0 : Math.max(0, amount - reported.reduce((sum, part) => sum + part.amount, 0));
+    if (textTokens > 0) rows.push([[modalityIcon("text"), " ", label], textTokens, unitPrice, textAmount]);
+    for (const part of reported) {
+      if (part.tokens > 0) rows.push([[modalityIcon(part.modality), " ", label], part.tokens, part.rate, part.amount]);
+    }
   }
   return [
     el("div", { class: "cost-tooltip-title", text: m("ui.cost_breakdown") }),

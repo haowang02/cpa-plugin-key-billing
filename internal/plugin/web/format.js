@@ -22,16 +22,26 @@ const IMAGE_RATE_FIELDS = {
   output_per_1m: "image_output_per_1m"
 };
 
-function pricesImagesSeparately(row) { return Object.values(IMAGE_RATE_FIELDS).some((field) => row[field] != null); }
+const AUDIO_RATE_FIELDS = {
+  input_per_1m: "audio_input_per_1m",
+  cache_read_per_1m: "audio_cache_read_per_1m",
+  output_per_1m: "audio_output_per_1m"
+};
+
+const MODALITY_RATE_FIELDS = [["image", IMAGE_RATE_FIELDS], ["audio", AUDIO_RATE_FIELDS]];
+
+function pricesModalitySeparately(row, fields) { return Object.values(fields).some((field) => row[field] != null); }
 
 function priceValue(value, currency) { return value == null ? el("span", { class: "muted", text: "—" }) : money(value, currency); }
 
 function priceRateValue(row, field, value = row[field]) {
-  const imageField = IMAGE_RATE_FIELDS[field];
   const text = priceValue(value, row.currency);
-  if (!imageField || !pricesImagesSeparately(row)) return text;
-  const image = row[imageField];
-  return modalityPair(text, image == null ? null : priceValue(image, row.currency));
+  const modalities = MODALITY_RATE_FIELDS.filter(([, fields]) => fields[field] && pricesModalitySeparately(row, fields));
+  if (!modalities.length) return text;
+  return modalityParts([
+    ["text", text],
+    ...modalities.map(([modality, fields]) => [modality, row[fields[field]] == null ? null : priceValue(row[fields[field]], row.currency)])
+  ]);
 }
 
 function moneyChoice() {

@@ -1173,6 +1173,7 @@ dialog.drawer[open] { display: flex; flex-direction: column; }
 .switch-field { display: flex; align-items: center; gap: 8px; color: var(--text-primary); font-size: 13px; margin-top: 16px; }
 .switch-field input { width: auto; }
 .tier-fields { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border-color); }
+.price-modality-note { margin: 8px 0 0; }
 .table-footnote { margin: 12px 0 0; }
 .selection-list, .routing-list {
   width: 100%;
@@ -1822,7 +1823,21 @@ button.column-setting-handle { align-self: stretch; width: 32px; cursor: grab; t
 #keys-body tr.key-deleted .bar-fill { background: var(--text-tertiary); }
 
 .modality-pair { display: inline-flex; align-items: center; justify-content: flex-end; gap: 0.6em; white-space: nowrap; }
-.modality-part { display: inline-flex; align-items: center; gap: 0.25em; }
-.modality-icon { display: inline-flex; align-items: center; vertical-align: middle; }
+.modality-part { display: inline-flex; align-items: center; gap: 0.25em; white-space: nowrap; }
+.modality-icon { display: inline-flex; flex: none; align-items: center; vertical-align: middle; }
 .modality-icon .lucide-icon { width: 1em; height: 1em; }
 .num .modality-pair { width: 100%; }
+.cost-tooltip-grid > span:has(.modality-icon) { display: inline-flex; align-items: center; gap: 0.3em; }
+.account-model-card .modality-pair { flex-wrap: wrap; row-gap: 2px; }
+.account-model-price-row:has(.modality-pair) { grid-template-columns: auto minmax(0, 1fr); }
+.account-model-price-row:has(.modality-pair) .account-model-base-price { max-width: 100%; white-space: normal; }
+.account-model-price-row.tiered:has(.modality-pair) .account-model-long-price {
+  grid-column: 1 / -1;
+  grid-template-columns: auto minmax(0, auto);
+  justify-content: end;
+  padding-left: 0;
+  padding-top: 4px;
+  border-left: 0;
+  border-top: 1px solid var(--border-color);
+}
+.account-model-price-row.tiered:has(.modality-pair) .account-model-long-price strong { white-space: normal; }
