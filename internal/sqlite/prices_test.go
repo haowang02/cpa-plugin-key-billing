@@ -19,7 +19,10 @@ func TestCustomPriceUpdatesTouchOnlyTheirModelAndPublishAfterCommit(t *testing.T
 	}
 	for _, model := range []string{"Model-A", "untouched"} {
 		if _, err := store.UpsertPrice(billing.CustomPrice{
-			ModelID: model, PriceRates: billing.PriceRates{InputPer1M: 1, ImageInputPer1M: price(8), ImageCacheReadPer1M: price(0)},
+			ModelID: model, PriceRates: billing.PriceRates{
+				InputPer1M: 1, ImageInputPer1M: price(8), ImageCacheReadPer1M: price(0),
+				AudioInputPer1M: price(12), AudioCacheReadPer1M: price(0),
+			},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -47,6 +50,7 @@ func TestCustomPriceUpdatesTouchOnlyTheirModelAndPublishAfterCommit(t *testing.T
 	updated, err := store.UpsertPrice(billing.CustomPrice{
 		ModelID: " MODEL-A ", PriceRates: billing.PriceRates{
 			InputPer1M: 7, ImageInputPer1M: price(9), ImageOutputPer1M: price(32),
+			AudioInputPer1M: price(14), AudioOutputPer1M: price(40),
 			LongContext: &billing.LongContextPrice{ThresholdInputTokens: 100, InputPer1M: 9},
 		},
 	})
@@ -96,6 +100,9 @@ func TestCustomPriceUpdatesTouchOnlyTheirModelAndPublishAfterCommit(t *testing.T
 	if cached := persisted["untouched"].ImageCacheReadPer1M; cached == nil || *cached != 0 {
 		t.Fatal("explicit zero image rate was lost")
 	}
+	if cached := persisted["untouched"].AudioCacheReadPer1M; cached == nil || *cached != 0 {
+		t.Fatal("explicit zero audio rate was lost")
+	}
 	if stored := persisted["model-a"]; !reflect.DeepEqual(stored.PriceRates, updated.PriceRates) {
 		t.Fatalf("failed mutation changed persisted price: %+v", stored)
 	}
@@ -105,7 +112,9 @@ func TestCustomPriceUpdatesTouchOnlyTheirModelAndPublishAfterCommit(t *testing.T
 	}
 	price, model, err = store.ResolveModelPrice("upstream", "MODEL-A(high)", false)
 	if err != nil || model != "Model-A" || price.InputPer1M != 7 || price.ImageInputPer1M == nil || *price.ImageInputPer1M != 9 ||
-		price.ImageCacheReadPer1M != nil || price.ImageOutputPer1M == nil || *price.ImageOutputPer1M != 32 {
+		price.ImageCacheReadPer1M != nil || price.ImageOutputPer1M == nil || *price.ImageOutputPer1M != 32 ||
+		price.AudioInputPer1M == nil || *price.AudioInputPer1M != 14 ||
+		price.AudioCacheReadPer1M != nil || price.AudioOutputPer1M == nil || *price.AudioOutputPer1M != 40 {
 		t.Fatalf("restart lost indexed price: %+v, %q, %v", price, model, err)
 	}
 }

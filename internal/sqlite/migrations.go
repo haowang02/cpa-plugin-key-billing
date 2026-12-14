@@ -71,11 +71,36 @@ func migrateSchema(tx *sql.Tx, version int, storedHeaders StoredQuotaHeaders) er
 	if version <= 28 {
 		steps = append(steps, migrateCredentialTestModels)
 	}
-	steps = append(steps, migrateTokenDetails)
+	if version <= 29 {
+		steps = append(steps, migrateTokenDetails)
+	}
+	steps = append(steps, migrateAudioTokenDetails)
 	for _, step := range steps {
 		if err := step(tx); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// Schema 31 adds audio token pricing; a cleared hash makes the next sync reparse stored catalogs while prices stay usable.
+func migrateAudioTokenDetails(tx *sql.Tx) error {
+	if _, err := tx.Exec(`
+		ALTER TABLE prices ADD COLUMN audio_input_per_1m REAL;
+		ALTER TABLE prices ADD COLUMN audio_cache_read_per_1m REAL;
+		ALTER TABLE prices ADD COLUMN audio_output_per_1m REAL;
+		ALTER TABLE request_events ADD COLUMN audio_input_tokens INTEGER;
+		ALTER TABLE request_events ADD COLUMN audio_cache_read_tokens INTEGER;
+		ALTER TABLE request_events ADD COLUMN audio_output_tokens INTEGER;
+		ALTER TABLE request_events ADD COLUMN audio_input_cost REAL NOT NULL DEFAULT 0;
+		ALTER TABLE request_events ADD COLUMN audio_cache_read_cost REAL NOT NULL DEFAULT 0;
+		ALTER TABLE request_events ADD COLUMN audio_output_cost REAL NOT NULL DEFAULT 0;
+		ALTER TABLE request_events ADD COLUMN applied_audio_input_per_1m REAL NOT NULL DEFAULT 0;
+		ALTER TABLE request_events ADD COLUMN applied_audio_cache_read_per_1m REAL NOT NULL DEFAULT 0;
+		ALTER TABLE request_events ADD COLUMN applied_audio_output_per_1m REAL NOT NULL DEFAULT 0;
+		UPDATE reference_prices_metadata SET content_hash = '';
+	`); err != nil {
+		return fmt.Errorf("Add audio token detail pricing: %w", err)
 	}
 	return nil
 }

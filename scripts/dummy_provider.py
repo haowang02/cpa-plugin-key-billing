@@ -70,7 +70,7 @@ class Turn:
         return self.input_total + self.output_tokens
 
     def chat_usage(self):
-        return {
+        usage = {
             "prompt_tokens": self.input_total,
             "completion_tokens": self.output_tokens,
             "total_tokens": self.total_tokens,
@@ -79,6 +79,11 @@ class Turn:
                 "cache_creation_tokens": CACHE_WRITE_TOKENS,
             },
         }
+        if self.model == "e2e-chat-audio":
+            usage["prompt_tokens_details"]["audio_tokens"] = 24
+            usage["prompt_tokens_details"]["cached_audio_tokens"] = 4
+            usage["completion_tokens_details"] = {"audio_tokens": 3}
+        return usage
 
     def responses_usage(self):
         return {

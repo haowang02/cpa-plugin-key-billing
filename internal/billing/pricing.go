@@ -20,6 +20,9 @@ type PriceRates struct {
 	ImageInputPer1M     *float64          `json:"image_input_per_1m,omitempty"`
 	ImageCacheReadPer1M *float64          `json:"image_cache_read_per_1m,omitempty"`
 	ImageOutputPer1M    *float64          `json:"image_output_per_1m,omitempty"`
+	AudioInputPer1M     *float64          `json:"audio_input_per_1m,omitempty"`
+	AudioCacheReadPer1M *float64          `json:"audio_cache_read_per_1m,omitempty"`
+	AudioOutputPer1M    *float64          `json:"audio_output_per_1m,omitempty"`
 	LongContext         *LongContextPrice `json:"long_context,omitempty"`
 }
 
@@ -33,6 +36,9 @@ type Price struct {
 	ImageInputPer1M     *float64                  `json:"image_input_per_1m,omitempty"`
 	ImageCacheReadPer1M *float64                  `json:"image_cache_read_per_1m,omitempty"`
 	ImageOutputPer1M    *float64                  `json:"image_output_per_1m,omitempty"`
+	AudioInputPer1M     *float64                  `json:"audio_input_per_1m,omitempty"`
+	AudioCacheReadPer1M *float64                  `json:"audio_cache_read_per_1m,omitempty"`
+	AudioOutputPer1M    *float64                  `json:"audio_output_per_1m,omitempty"`
 	Source              PriceSource               `json:"source"`
 	LongContext         *ResolvedLongContextPrice `json:"long_context,omitempty"`
 }
@@ -66,6 +72,9 @@ type Cost struct {
 	ImageInput     float64  `json:"image_input"`
 	ImageCacheRead float64  `json:"image_cache_read"`
 	ImageOutput    float64  `json:"image_output"`
+	AudioInput     float64  `json:"audio_input"`
+	AudioCacheRead float64  `json:"audio_cache_read"`
+	AudioOutput    float64  `json:"audio_output"`
 
 	UncachedInputTokens  int64  `json:"uncached_input_tokens"`
 	CacheReadTokens      int64  `json:"cache_read_tokens"`
@@ -76,6 +85,9 @@ type Cost struct {
 	ImageInputTokens     *int64 `json:"image_input_tokens"`
 	ImageCacheReadTokens *int64 `json:"image_cache_read_tokens"`
 	ImageOutputTokens    *int64 `json:"image_output_tokens"`
+	AudioInputTokens     *int64 `json:"audio_input_tokens"`
+	AudioCacheReadTokens *int64 `json:"audio_cache_read_tokens"`
+	AudioOutputTokens    *int64 `json:"audio_output_tokens"`
 
 	Tiered                     bool    `json:"tiered,omitempty"`
 	LongContext                bool    `json:"long_context,omitempty"`
@@ -88,6 +100,9 @@ type Cost struct {
 	AppliedImageInputPer1M     float64 `json:"applied_image_input_per_1m"`
 	AppliedImageCacheReadPer1M float64 `json:"applied_image_cache_read_per_1m"`
 	AppliedImageOutputPer1M    float64 `json:"applied_image_output_per_1m"`
+	AppliedAudioInputPer1M     float64 `json:"applied_audio_input_per_1m"`
+	AppliedAudioCacheReadPer1M float64 `json:"applied_audio_cache_read_per_1m"`
+	AppliedAudioOutputPer1M    float64 `json:"applied_audio_output_per_1m"`
 }
 
 // Invalid or unclassified records are never guessed and cost zero.
@@ -129,31 +144,41 @@ func ComputeCost(price Price, breakdown TokenBreakdown) Cost {
 	if cost.CacheWrite1hTokens != nil {
 		cost.AppliedCacheWrite1hPer1M = cacheWritePrice * CacheWrite1hRateMultiplier
 	}
-	if price.hasImageRates() {
-		cost.ImageInputTokens, cost.ImageCacheReadTokens = breakdown.Detail.ImageInputTokens, breakdown.Detail.ImageCacheReadTokens
-		cost.ImageOutputTokens = breakdown.Detail.ImageOutputTokens
-		if cost.ImageInputTokens != nil {
-			cost.AppliedImageInputPer1M = inheritedRate(price.ImageInputPer1M, inputPrice)
-		}
-		if cost.ImageCacheReadTokens != nil {
-			cost.AppliedImageCacheReadPer1M = inheritedRate(price.ImageCacheReadPer1M, cacheReadPrice)
-		}
-		if cost.ImageOutputTokens != nil {
-			cost.AppliedImageOutputPer1M = inheritedRate(price.ImageOutputPer1M, outputPrice)
-		}
+	if price.ImageInputPer1M != nil || price.ImageCacheReadPer1M != nil || price.ImageOutputPer1M != nil {
+		cost.ImageInputTokens, cost.AppliedImageInputPer1M, cost.ImageInput =
+			priceModalityItem(breakdown.Detail.ImageInputTokens, price.ImageInputPer1M, inputPrice)
+		cost.ImageCacheReadTokens, cost.AppliedImageCacheReadPer1M, cost.ImageCacheRead =
+			priceModalityItem(breakdown.Detail.ImageCacheReadTokens, price.ImageCacheReadPer1M, cacheReadPrice)
+		cost.ImageOutputTokens, cost.AppliedImageOutputPer1M, cost.ImageOutput =
+			priceModalityItem(breakdown.Detail.ImageOutputTokens, price.ImageOutputPer1M, outputPrice)
 	}
-	imageInput, imageRead, imageOutput := tokenCount(cost.ImageInputTokens), tokenCount(cost.ImageCacheReadTokens), tokenCount(cost.ImageOutputTokens)
+	if price.AudioInputPer1M != nil || price.AudioCacheReadPer1M != nil || price.AudioOutputPer1M != nil {
+		cost.AudioInputTokens, cost.AppliedAudioInputPer1M, cost.AudioInput =
+			priceModalityItem(breakdown.Detail.AudioInputTokens, price.AudioInputPer1M, inputPrice)
+		cost.AudioCacheReadTokens, cost.AppliedAudioCacheReadPer1M, cost.AudioCacheRead =
+			priceModalityItem(breakdown.Detail.AudioCacheReadTokens, price.AudioCacheReadPer1M, cacheReadPrice)
+		cost.AudioOutputTokens, cost.AppliedAudioOutputPer1M, cost.AudioOutput =
+			priceModalityItem(breakdown.Detail.AudioOutputTokens, price.AudioOutputPer1M, outputPrice)
+	}
 	hour := tokenCount(cost.CacheWrite1hTokens)
-	cost.ImageInput = perMillion(imageInput, cost.AppliedImageInputPer1M)
-	cost.ImageCacheRead = perMillion(imageRead, cost.AppliedImageCacheReadPer1M)
-	cost.ImageOutput = perMillion(imageOutput, cost.AppliedImageOutputPer1M)
 	cost.CacheWrite1h = perMillion(hour, cost.AppliedCacheWrite1hPer1M)
-	cost.UncachedInput = perMillion(cost.UncachedInputTokens-imageInput, inputPrice) + cost.ImageInput
-	cost.CacheRead = perMillion(cost.CacheReadTokens-imageRead, cacheReadPrice) + cost.ImageCacheRead
+	cost.UncachedInput = perMillion(cost.UncachedInputTokens-tokenCount(cost.ImageInputTokens)-tokenCount(cost.AudioInputTokens), inputPrice) +
+		cost.ImageInput + cost.AudioInput
+	cost.CacheRead = perMillion(cost.CacheReadTokens-tokenCount(cost.ImageCacheReadTokens)-tokenCount(cost.AudioCacheReadTokens), cacheReadPrice) +
+		cost.ImageCacheRead + cost.AudioCacheRead
 	cost.CacheWrite = perMillion(cost.CacheWriteTokens-hour, cacheWritePrice) + cost.CacheWrite1h
-	cost.Output = perMillion(cost.BilledOutputTokens-imageOutput, outputPrice) + cost.ImageOutput
+	cost.Output = perMillion(cost.BilledOutputTokens-tokenCount(cost.ImageOutputTokens)-tokenCount(cost.AudioOutputTokens), outputPrice) +
+		cost.ImageOutput + cost.AudioOutput
 	cost.Total = cost.UncachedInput + cost.CacheRead + cost.CacheWrite + cost.Output
 	return cost
+}
+
+func priceModalityItem(tokens *int64, rate *float64, parentRate float64) (billed *int64, appliedRate, amount float64) {
+	if tokens == nil {
+		return nil, 0, 0
+	}
+	applied := inheritedRate(rate, parentRate)
+	return tokens, applied, perMillion(*tokens, applied)
 }
 
 func (c *Cost) multiply(multiplier float64) {
@@ -166,6 +191,9 @@ func (c *Cost) multiply(multiplier float64) {
 	c.ImageInput *= multiplier
 	c.ImageCacheRead *= multiplier
 	c.ImageOutput *= multiplier
+	c.AudioInput *= multiplier
+	c.AudioCacheRead *= multiplier
+	c.AudioOutput *= multiplier
 	c.Total = c.UncachedInput + c.CacheRead + c.CacheWrite + c.Output
 	c.AppliedInputPer1M *= multiplier
 	c.AppliedOutputPer1M *= multiplier
@@ -175,6 +203,9 @@ func (c *Cost) multiply(multiplier float64) {
 	c.AppliedImageInputPer1M *= multiplier
 	c.AppliedImageCacheReadPer1M *= multiplier
 	c.AppliedImageOutputPer1M *= multiplier
+	c.AppliedAudioInputPer1M *= multiplier
+	c.AppliedAudioCacheReadPer1M *= multiplier
+	c.AppliedAudioOutputPer1M *= multiplier
 }
 
 func perMillion(tokens int64, pricePer1M float64) float64 {
@@ -194,6 +225,9 @@ func (r PriceRates) resolve(source PriceSource, currency Currency) Price {
 		ImageInputPer1M:     r.ImageInputPer1M,
 		ImageCacheReadPer1M: r.ImageCacheReadPer1M,
 		ImageOutputPer1M:    r.ImageOutputPer1M,
+		AudioInputPer1M:     r.AudioInputPer1M,
+		AudioCacheReadPer1M: r.AudioCacheReadPer1M,
+		AudioOutputPer1M:    r.AudioOutputPer1M,
 		Source:              source,
 	}
 	if tier := r.LongContext; tier != nil {
@@ -217,6 +251,9 @@ func samePriceRates(a, b PriceRates) bool {
 		sameOptionalPrice(a.ImageInputPer1M, b.ImageInputPer1M) &&
 		sameOptionalPrice(a.ImageCacheReadPer1M, b.ImageCacheReadPer1M) &&
 		sameOptionalPrice(a.ImageOutputPer1M, b.ImageOutputPer1M) &&
+		sameOptionalPrice(a.AudioInputPer1M, b.AudioInputPer1M) &&
+		sameOptionalPrice(a.AudioCacheReadPer1M, b.AudioCacheReadPer1M) &&
+		sameOptionalPrice(a.AudioOutputPer1M, b.AudioOutputPer1M) &&
 		sameLongContextPrice(a.LongContext, b.LongContext)
 }
 
@@ -247,7 +284,10 @@ func (r PriceRates) validate(modelID string) error {
 	if r.CacheWritePer1M != nil && invalidAmount(*r.CacheWritePer1M) {
 		return invalidf("Model %q: cache write rate must be a finite non-negative number", modelID)
 	}
-	for _, rate := range []*float64{r.ImageInputPer1M, r.ImageCacheReadPer1M, r.ImageOutputPer1M} {
+	for _, rate := range []*float64{
+		r.ImageInputPer1M, r.ImageCacheReadPer1M, r.ImageOutputPer1M,
+		r.AudioInputPer1M, r.AudioCacheReadPer1M, r.AudioOutputPer1M,
+	} {
 		if rate != nil && invalidAmount(*rate) {
 			return invalidf("Model %q: token rates must be finite non-negative numbers", modelID)
 		}
@@ -271,10 +311,6 @@ func (r PriceRates) validate(modelID string) error {
 
 func invalidAmount(value float64) bool {
 	return value < 0 || math.IsNaN(value) || math.IsInf(value, 0)
-}
-
-func (p Price) hasImageRates() bool {
-	return p.ImageInputPer1M != nil || p.ImageCacheReadPer1M != nil || p.ImageOutputPer1M != nil
 }
 
 func inheritedRate(rate *float64, fallback float64) float64 {

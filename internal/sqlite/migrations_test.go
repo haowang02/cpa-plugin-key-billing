@@ -909,8 +909,23 @@ func TestV18ExecutionMetadataMigrationPreservesAllEvents(t *testing.T) {
 	}
 }
 
+func dropAudioTokenDetailColumns(t *testing.T, db *sql.DB) {
+	t.Helper()
+	for table, columns := range map[string][]string{
+		"prices":         {"audio_input_per_1m", "audio_cache_read_per_1m", "audio_output_per_1m"},
+		"request_events": {"audio_input_tokens", "audio_cache_read_tokens", "audio_output_tokens", "audio_input_cost", "audio_cache_read_cost", "audio_output_cost", "applied_audio_input_per_1m", "applied_audio_cache_read_per_1m", "applied_audio_output_per_1m"},
+	} {
+		for _, column := range columns {
+			if _, err := db.Exec("ALTER TABLE " + table + " DROP COLUMN " + column); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
 func dropTokenDetailColumns(t *testing.T, db *sql.DB) {
 	t.Helper()
+	dropAudioTokenDetailColumns(t, db)
 	for table, columns := range map[string][]string{
 		"prices":         {"image_input_per_1m", "image_cache_read_per_1m", "image_output_per_1m"},
 		"request_events": {"cache_write_5m_tokens", "cache_write_1h_tokens", "image_input_tokens", "image_cache_read_tokens", "image_output_tokens", "cache_write_1h_cost", "image_input_cost", "image_cache_read_cost", "image_output_cost", "applied_cache_write_1h_per_1m", "applied_image_input_per_1m", "applied_image_cache_read_per_1m", "applied_image_output_per_1m"},
@@ -947,7 +962,144 @@ func TestV29TokenDetailMigrationPreservesRows(t *testing.T) {
 	if !reflect.DeepEqual(before, after) {
 		t.Fatalf("history changed: before=%+v after=%+v", before, after)
 	}
-	if p := mustLoad(t, migrated).State.Prices["dummy"]; p.InputPer1M != 5 || p.ImageInputPer1M != nil || p.ImageCacheReadPer1M != nil || p.ImageOutputPer1M != nil {
+	if p := mustLoad(t, migrated).State.Prices["dummy"]; p.InputPer1M != 5 ||
+		p.ImageInputPer1M != nil || p.ImageCacheReadPer1M != nil || p.ImageOutputPer1M != nil ||
+		p.AudioInputPer1M != nil || p.AudioCacheReadPer1M != nil || p.AudioOutputPer1M != nil {
 		t.Fatalf("price changed: %+v", p)
+	}
+}
+
+func TestV30AudioTokenMigrationPreservesRowsInvalidatesReferenceCacheAndRollsBack(t *testing.T) {
+	rawCatalog, err := os.ReadFile("../billing/testdata/models_dev_prices.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	path := filepath.Join(t.TempDir(), "v30.db")
+	open := func(path string) (billing.Repository, error) { return Open(path, nil) }
+	cfg := billing.DefaultConfig()
+	cfg.StateFile = path
+
+	seedStore := billing.NewStore(open, func(context.Context) ([]byte, error) { return rawCatalog, nil })
+	if err := seedStore.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	seededMeta, err := seedStore.EnsureReferencePrices()
+	if err != nil || !seededMeta.Usable || seededMeta.ContentHash == "" {
+		t.Fatalf("seeded reference metadata = %+v, err = %v", seededMeta, err)
+	}
+	seedStore.Close()
+
+	database, err := Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imgIn, imgRead, imgOut := int64(40), int64(20), int64(10)
+	normal := requestEvent("scope", now)
+	normal.Cost.ImageInputTokens, normal.Cost.ImageCacheReadTokens, normal.Cost.ImageOutputTokens = &imgIn, &imgRead, &imgOut
+	normal.Cost.ImageInput, normal.Cost.ImageCacheRead, normal.Cost.ImageOutput = .00032, .00004, .00032
+	normal.Cost.AppliedImageInputPer1M, normal.Cost.AppliedImageCacheReadPer1M, normal.Cost.AppliedImageOutputPer1M = 8, 2, 32
+	mustSave(t, database, billing.NewState(), billing.Changes{
+		NormalRequestEvents: []billing.RequestEvent{normal, {At: now.Add(time.Second), Scope: "scope"}},
+		RequestErrorEvents: []billing.RequestErrorEvent{{
+			Event: billing.RequestEvent{At: now.Add(2 * time.Second), Scope: "scope"},
+			Error: billing.RequestError{StatusCode: 502, ErrorType: "upstream_error", Body: "preserved failure"},
+		}},
+	})
+	if err := database.UpsertPrice(billing.CustomPrice{
+		ModelID: "dummy", Currency: billing.USD,
+		PriceRates: billing.PriceRates{InputPer1M: 5, ImageInputPer1M: price(8), ImageCacheReadPer1M: price(0), ImageOutputPer1M: price(32)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	beforeEvents, err := database.RequestEvents(billing.RequestEventQuery{}, time.Time{})
+	if err != nil || len(beforeEvents.Entries) != 3 {
+		t.Fatalf("before events = %+v, err = %v", beforeEvents, err)
+	}
+	beforeErrors, err := database.RequestErrors(billing.RequestErrorQuery{}, time.Time{})
+	if err != nil || len(beforeErrors.Entries) != 1 {
+		t.Fatalf("before errors = %+v, err = %v", beforeErrors, err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	dropAudioTokenDetailColumns(t, raw)
+	if _, err := raw.Exec(`PRAGMA user_version = 30;
+		CREATE TRIGGER reject_metadata_update BEFORE UPDATE ON reference_prices_metadata
+		BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if failedOpen, err := Open(path, nil); err == nil {
+		failedOpen.Close()
+		t.Fatal("v30 migration succeeded despite metadata update failure")
+	}
+	var version, audioCols int
+	var storedHash string
+	if err := raw.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 30 {
+		t.Fatalf("version after rollback = %d, err = %v, want 30", version, err)
+	}
+	if err := raw.QueryRow(`SELECT
+		(SELECT count(*) FROM pragma_table_info('prices') WHERE name LIKE 'audio_%') +
+		(SELECT count(*) FROM pragma_table_info('request_events') WHERE name LIKE '%audio_%')`).Scan(&audioCols); err != nil || audioCols != 0 {
+		t.Fatalf("audio columns after rollback = %d, err = %v", audioCols, err)
+	}
+	if err := raw.QueryRow("SELECT content_hash FROM reference_prices_metadata WHERE id = 1").Scan(&storedHash); err != nil || storedHash != seededMeta.ContentHash {
+		t.Fatalf("content_hash after rollback = %q, err = %v", storedHash, err)
+	}
+	if _, err := raw.Exec(`DROP TRIGGER reject_metadata_update;
+		CREATE TRIGGER preserve_event_rows BEFORE UPDATE ON request_events BEGIN SELECT RAISE(ABORT, 'event rewritten'); END;
+		CREATE TRIGGER preserve_price_rows BEFORE UPDATE ON prices BEGIN SELECT RAISE(ABORT, 'price rewritten'); END;`); err != nil {
+		t.Fatal(err)
+	}
+
+	var downloads int
+	failDownload := true
+	migrated := billing.NewStore(open, func(context.Context) ([]byte, error) {
+		downloads++
+		if failDownload {
+			return nil, fmt.Errorf("network unavailable")
+		}
+		return rawCatalog, nil
+	})
+	defer migrated.Close()
+	if err := migrated.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if meta := migrated.ReferencePriceMetadata(); !meta.Usable || meta.ContentHash != "" || downloads != 0 {
+		t.Fatalf("migrated reference metadata = %+v, downloads = %d", meta, downloads)
+	}
+	// A failed sync must not block price resolution or invalidate stored reference prices.
+	if resolved, _, err := migrated.ResolveModelPrice("gpt-4o", "", true); err != nil || resolved.Source != billing.PriceSourceReference || downloads != 1 {
+		t.Fatalf("reference price during outage = %+v, downloads = %d, err = %v", resolved, downloads, err)
+	}
+	// Identical catalog content must be reparsed once downloads succeed.
+	failDownload = false
+	if refreshed, err := migrated.RefreshReferencePrices(); err != nil || !refreshed.Changed || !refreshed.Metadata.Usable ||
+		refreshed.Metadata.Version != seededMeta.Version+1 || refreshed.Metadata.ContentHash != seededMeta.ContentHash {
+		t.Fatalf("recovery refresh = %+v, err = %v", refreshed, err)
+	}
+	migrated.Close()
+
+	db := openDatabase(t, path)
+	assertMigratedSchema(t, db)
+	afterEvents, err := db.RequestEvents(billing.RequestEventQuery{}, time.Time{})
+	if err != nil || !reflect.DeepEqual(beforeEvents, afterEvents) {
+		t.Fatalf("migrated events changed: before=%+v after=%+v err=%v", beforeEvents, afterEvents, err)
+	}
+	afterErrors, err := db.RequestErrors(billing.RequestErrorQuery{}, time.Time{})
+	if err != nil || !reflect.DeepEqual(beforeErrors, afterErrors) {
+		t.Fatalf("migrated errors changed: before=%+v after=%+v err=%v", beforeErrors, afterErrors, err)
+	}
+	if p := mustLoad(t, db).State.Prices["dummy"]; p.InputPer1M != 5 ||
+		p.ImageInputPer1M == nil || *p.ImageInputPer1M != 8 || p.ImageCacheReadPer1M == nil || *p.ImageCacheReadPer1M != 0 ||
+		p.ImageOutputPer1M == nil || *p.ImageOutputPer1M != 32 ||
+		p.AudioInputPer1M != nil || p.AudioCacheReadPer1M != nil || p.AudioOutputPer1M != nil {
+		t.Fatalf("migrated price = %+v", p)
 	}
 }

@@ -21,13 +21,16 @@ type TokenOutputBreakdown struct {
 	ReasoningTokens    int64
 }
 
-// ImageInputTokens excludes cached images; nil counters mean unreported detail.
+// ImageInputTokens and AudioInputTokens exclude cached tokens; nil counters mean unreported detail.
 type TokenDetail struct {
 	CacheWrite5mTokens   *int64
 	CacheWrite1hTokens   *int64
 	ImageInputTokens     *int64
 	ImageCacheReadTokens *int64
 	ImageOutputTokens    *int64
+	AudioInputTokens     *int64
+	AudioCacheReadTokens *int64
+	AudioOutputTokens    *int64
 }
 
 // Provider usage is normalized into these non-overlapping buckets before pricing.
@@ -58,11 +61,10 @@ func (b TokenBreakdown) Valid() bool {
 	}
 	d := b.Detail
 	return (b.Quality != TokenAccountingComplete || b.UnclassifiedTokens == 0) &&
-		validTokenCount(d.CacheWrite5mTokens, b.Input.CacheWriteTokens) &&
-		validTokenCount(d.CacheWrite1hTokens, b.Input.CacheWriteTokens-tokenCount(d.CacheWrite5mTokens)) &&
-		validTokenCount(d.ImageInputTokens, b.Input.UncachedTokens) &&
-		validTokenCount(d.ImageCacheReadTokens, b.Input.CacheReadTokens) &&
-		validTokenCount(d.ImageOutputTokens, b.Output.NonReasoningTokens)
+		validTokenPair(d.CacheWrite5mTokens, d.CacheWrite1hTokens, b.Input.CacheWriteTokens) &&
+		validTokenPair(d.ImageInputTokens, d.AudioInputTokens, b.Input.UncachedTokens) &&
+		validTokenPair(d.ImageCacheReadTokens, d.AudioCacheReadTokens, b.Input.CacheReadTokens) &&
+		validTokenPair(d.ImageOutputTokens, d.AudioOutputTokens, b.Output.NonReasoningTokens)
 }
 
 func (b TokenBreakdown) Billable() bool {
@@ -78,4 +80,8 @@ func tokenCount(value *int64) int64 {
 
 func validTokenCount(count *int64, total int64) bool {
 	return count == nil || *count >= 0 && *count <= total
+}
+
+func validTokenPair(first, second *int64, total int64) bool {
+	return validTokenCount(first, total) && validTokenCount(second, total-tokenCount(first))
 }

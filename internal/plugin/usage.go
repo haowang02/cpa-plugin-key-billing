@@ -101,32 +101,97 @@ func usageBreakdown(record UsageRecord) billing.TokenBreakdown {
 
 func (d UsageDetail) tokenDetails(b billing.TokenBreakdown) billing.TokenDetail {
 	var detail billing.TokenDetail
-	var five, hour int64
-	if d.CacheCreation5mTokens != nil {
-		five = *d.CacheCreation5mTokens
-	}
-	if d.CacheCreation1hTokens != nil {
-		hour = *d.CacheCreation1hTokens
-	}
-	if total, ok := checkedTokenSum(five, hour); ok && total <= b.Input.CacheWriteTokens {
+	if sumWithin(b.Input.CacheWriteTokens, optionalInt64(d.CacheCreation5mTokens), optionalInt64(d.CacheCreation1hTokens)) {
 		detail.CacheWrite5mTokens, detail.CacheWrite1hTokens = d.CacheCreation5mTokens, d.CacheCreation1hTokens
 	}
-	if image := d.ImageInputTokens; image != nil {
-		cached := d.CachedImageTokens
-		if cached == nil && (b.Input.CacheReadTokens == 0 ||
-			d.CachedTextTokens != nil && *d.CachedTextTokens == b.Input.CacheReadTokens) {
-			cached = new(int64)
-		}
-		if cached != nil && *cached >= 0 && *cached <= *image &&
-			*cached <= b.Input.CacheReadTokens && *image-*cached <= b.Input.UncachedTokens {
-			uncached := *image - *cached
-			detail.ImageInputTokens, detail.ImageCacheReadTokens = &uncached, cached
+
+	audioInput, okAudioInput := parseOptionalInt64(d.AudioInputTokens)
+	cachedAudio, okCachedAudio := parseOptionalInt64(d.CachedAudioTokens)
+	if !okAudioInput || !okCachedAudio {
+		audioInput, cachedAudio = nil, nil
+	}
+	audioOutput, _ := parseOptionalInt64(d.AudioOutputTokens)
+
+	// Validate explicit total+cache pairs first; only a verified modality participates in inferring the other.
+	imgUncached, imgCached := validatedModalityInput(d.ImageInputTokens, d.CachedImageTokens, b)
+	audUncached, audCached := validatedModalityInput(audioInput, cachedAudio, b)
+	if d.ImageInputTokens != nil && d.CachedImageTokens == nil &&
+		otherCachesCoverAll(b.Input.CacheReadTokens, d.CachedTextTokens, audCached) {
+		imgUncached, imgCached = validatedModalityInput(d.ImageInputTokens, new(int64), b)
+	}
+	invalidImageCache := d.CachedImageTokens != nil && imgCached == nil
+	if audioInput != nil && cachedAudio == nil && !invalidImageCache &&
+		otherCachesCoverAll(b.Input.CacheReadTokens, d.CachedTextTokens, imgCached) {
+		audUncached, audCached = validatedModalityInput(audioInput, new(int64), b)
+	}
+	if audUncached != nil {
+		textCached := max(optionalInt64(d.CachedTextTokens), 0)
+		uncachedOK := sumWithin(b.Input.UncachedTokens, optionalInt64(imgUncached), *audUncached)
+		cachedOK := sumWithin(b.Input.CacheReadTokens, optionalInt64(imgCached), *audCached, textCached)
+		if !uncachedOK || !cachedOK {
+			imgUncached, imgCached = nil, nil
+			audUncached, audCached = nil, nil
 		}
 	}
-	if image := d.ImageOutputTokens; image != nil && *image >= 0 && *image <= b.Output.NonReasoningTokens {
-		detail.ImageOutputTokens = image
+	detail.ImageInputTokens, detail.ImageCacheReadTokens = imgUncached, imgCached
+	detail.AudioInputTokens, detail.AudioCacheReadTokens = audUncached, audCached
+
+	imgOut := modalityOutputTokens(d.ImageOutputTokens, b.Output.NonReasoningTokens)
+	audOut := modalityOutputTokens(audioOutput, b.Output.NonReasoningTokens)
+	if imgOut != nil && audOut != nil && !sumWithin(b.Output.NonReasoningTokens, *imgOut, *audOut) {
+		imgOut, audOut = nil, nil
 	}
+	detail.ImageOutputTokens, detail.AudioOutputTokens = imgOut, audOut
 	return detail
+}
+
+func optionalInt64(v *int64) int64 {
+	if v == nil {
+		return 0
+	}
+	return *v
+}
+
+func sumWithin(limit int64, values ...int64) bool {
+	total, ok := checkedTokenSum(values...)
+	return ok && total <= limit
+}
+
+func parseOptionalInt64(raw json.RawMessage) (*int64, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, true
+	}
+	var value int64
+	if json.Unmarshal(raw, &value) != nil {
+		return nil, false
+	}
+	return &value, true
+}
+
+func validatedModalityInput(total, cached *int64, b billing.TokenBreakdown) (uncached, cacheRead *int64) {
+	if total == nil || cached == nil || *cached < 0 || *cached > *total ||
+		*cached > b.Input.CacheReadTokens || *total-*cached > b.Input.UncachedTokens {
+		return nil, nil
+	}
+	u, c := *total-*cached, *cached
+	return &u, &c
+}
+
+func otherCachesCoverAll(cacheRead int64, textCached, otherModalityCached *int64) bool {
+	if cacheRead == 0 {
+		return true
+	}
+	sum, ok := checkedTokenSum(optionalInt64(textCached), optionalInt64(otherModalityCached))
+	return ok && sum == cacheRead
+}
+
+func modalityOutputTokens(output *int64, limit int64) *int64 {
+	if output == nil || *output < 0 || *output > limit {
+		return nil
+	}
+	v := *output
+	return &v
 }
 
 func unknownUsageBreakdown(detail UsageDetail) billing.TokenBreakdown {

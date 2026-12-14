@@ -723,6 +723,24 @@ func TestUsageBreakdownOptionalDetails(t *testing.T) {
 		{name: "exceeds parents", json: `{"ImageInputTokens":81,"CachedImageTokens":0}`},
 		{name: "cached image exceeds parent", json: `{"ImageInputTokens":50,"CachedImageTokens":41}`},
 		{name: "overflowing TTL", json: `{"CacheCreation5mTokens":9223372036854775807,"CacheCreation1hTokens":9223372036854775807}`},
+		{
+			name: "audio and image mixed", json: `{"ImageInputTokens":40,"CachedImageTokens":10,"AudioInputTokens":35,"CachedAudioTokens":15,"ImageOutputTokens":3,"AudioOutputTokens":5}`,
+			want: billing.TokenDetail{
+				ImageInputTokens: count(30), ImageCacheReadTokens: count(10), ImageOutputTokens: count(3),
+				AudioInputTokens: count(20), AudioCacheReadTokens: count(15), AudioOutputTokens: count(5),
+			},
+		},
+		{
+			name: "audio cache inferred from text and image cache", json: `{"CachedTextTokens":25,"ImageInputTokens":30,"CachedImageTokens":15,"AudioInputTokens":20}`,
+			want: billing.TokenDetail{
+				ImageInputTokens: count(15), ImageCacheReadTokens: count(15),
+				AudioInputTokens: count(20), AudioCacheReadTokens: count(0),
+			},
+		},
+		{
+			name: "malformed audio preserves image", json: `{"ImageInputTokens":50,"CachedTextTokens":40,"AudioInputTokens":"bad","CachedAudioTokens":true,"AudioOutputTokens":{}}`,
+			want: billing.TokenDetail{ImageInputTokens: count(50), ImageCacheReadTokens: count(0)},
+		},
 		{name: "inconsistent parent", inconsistent: true, json: `{"TotalTokens":1,"ImageOutputTokens":8}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {

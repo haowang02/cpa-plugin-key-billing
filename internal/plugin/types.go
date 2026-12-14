@@ -248,6 +248,11 @@ type UsageDetail struct {
 	CachedTextTokens      *int64 `json:"CachedTextTokens"`
 	ImageOutputTokens     *int64 `json:"ImageOutputTokens"`
 
+	// Kept raw like UsageRecord.Generate so a malformed optional value cannot reject the whole record.
+	AudioInputTokens  json.RawMessage `json:"AudioInputTokens,omitempty"`
+	CachedAudioTokens json.RawMessage `json:"CachedAudioTokens,omitempty"`
+	AudioOutputTokens json.RawMessage `json:"AudioOutputTokens,omitempty"`
+
 	// Kept raw like UsageRecord.Generate.
 	Measurements json.RawMessage `json:"measurements"`
 }

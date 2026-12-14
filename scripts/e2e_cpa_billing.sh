@@ -10,8 +10,8 @@ set -euo pipefail
 #	8.0.44              GitHub 上的该发布版
 #	../CLIProxyAPI      代码目录，现场构建
 #	../cli-proxy-api    可执行文件，直接使用
-# Set CPA_E2E_REQUIRE_TOKEN_DETAILS=1 for hosts that expose image and cache-TTL
-# counters. Each added streaming/nonstreaming case must then report all details.
+# Set CPA_E2E_REQUIRE_TOKEN_DETAILS=1 for hosts that expose image, audio, and
+# cache-TTL counters. Each added streaming/nonstreaming case must then report all details.
 readonly github_repo="router-for-me/CLIProxyAPI"
 # The upstream is scripts/dummy_provider.py: it answers all four protocols and
 # Images API requests, so model requests use dummy credentials and fixed token
@@ -472,8 +472,15 @@ assert_token_detail_billing() {
   local port="$1" runtime_dir="$2" expected_count="$3"
   local protocol model stream body response_file events_file endpoint details observed
   management_call DELETE "$port" "/v0/management/plugins/cpa-key-billing/prices?model_id=codex%2Fgpt-image-1.5" >/dev/null
-  for protocol in images anthropic; do
-    if [[ "$protocol" == images ]]; then model="codex/gpt-image-1.5"; else model="e2e-claude-cache-ttl"; fi
+  management_call PUT "$port" "/v0/management/plugins/cpa-key-billing/prices" \
+    -H "Content-Type: application/json" \
+    --data '{"model_id":"e2e-chat-audio","currency":"USD","input_per_1m":1,"cache_read_per_1m":0.1,"cache_write_per_1m":1.25,"output_per_1m":2,"audio_input_per_1m":5,"audio_cache_read_per_1m":2,"audio_output_per_1m":10}' >/dev/null
+  for protocol in images anthropic chat; do
+    case "$protocol" in
+      images) model="codex/gpt-image-1.5" ;;
+      anthropic) model="e2e-claude-cache-ttl" ;;
+      chat) model="e2e-chat-audio" ;;
+    esac
     for stream in false true; do
       body="$(request_body "$protocol" "$model" "$stream" "Draw a small blue square.")"
       response_file="$runtime_dir/responses/token-detail-$protocol-$stream.txt"
@@ -497,7 +504,8 @@ assert_token_detail_billing() {
       wait_for_event_count "$port" "$expected_count" "$events_file"
       details="$(jq -c --arg protocol "$protocol" '.entries[0].cost |
         if $protocol == "images" then {image_input_tokens, image_cache_read_tokens, image_output_tokens}
-        else {cache_write_5m_tokens, cache_write_1h_tokens} end' "$events_file")"
+        elif $protocol == "anthropic" then {cache_write_5m_tokens, cache_write_1h_tokens}
+        else {audio_input_tokens, audio_cache_read_tokens, audio_output_tokens} end' "$events_file")"
       observed="$(jq -r 'if all(.[]; . != null) then "complete" elif any(.[]; . != null) then "partial" else "absent (parent-rate fallback)" end' <<<"$details")"
       log_step "Token 明细观测：$protocol stream=$stream strict=$require_token_details observed=$observed $details"
       if ! jq -e --arg model "$model" --arg protocol "$protocol" --arg endpoint "$endpoint" \
@@ -519,7 +527,7 @@ assert_token_detail_billing() {
               .image_output_tokens == 1056 and .applied_image_output_per_1m == 32 and
               (.image_output | near(1056 * 32 / 1000000)) and (.output | near(1056 * 32 / 1000000))
              else (.output | near(1056 * 10 / 1000000)) end) and .cache_read == 0 and .cache_write == 0)
-         else
+         elif $protocol == "anthropic" then
           .price_source == "custom" and (.cost |
             (if $strict == 1 then .cache_write_5m_tokens != null and .cache_write_1h_tokens != null else true end) and
             .uncached_input_tokens == 80 and .cache_read_tokens == 32 and .cache_write_tokens == 16 and .billed_output_tokens == 8 and
@@ -531,10 +539,36 @@ assert_token_detail_billing() {
              else (.cache_write | near(16 * 1.25 / 1000000)) end) and
             (.uncached_input | near(80 / 1000000)) and (.cache_read | near(32 * 0.1 / 1000000)) and
             (.output | near(8 * 2 / 1000000)))
+         else
+          .price_source == "custom" and (.cost |
+            .currency == "USD" and
+            (if $strict == 1 then .audio_input_tokens != null and .audio_cache_read_tokens != null and .audio_output_tokens != null else true end) and
+            .uncached_input_tokens == 80 and .cache_read_tokens == 32 and .cache_write_tokens == 16 and .billed_output_tokens == 8 and
+            (if .audio_input_tokens != null then
+              .audio_input_tokens == 20 and .audio_cache_read_tokens == 4 and
+              .applied_audio_input_per_1m == 5 and .applied_audio_cache_read_per_1m == 2 and
+              (.audio_input | near(20 * 5 / 1000000)) and (.audio_cache_read | near(4 * 2 / 1000000)) and
+              (.uncached_input | near((60 * 1 + 20 * 5) / 1000000)) and
+              (.cache_read | near((28 * 0.1 + 4 * 2) / 1000000))
+             else
+              .audio_cache_read_tokens == null and
+              (.audio_input // 0) == 0 and (.audio_cache_read // 0) == 0 and
+              (.applied_audio_input_per_1m // 0) == 0 and (.applied_audio_cache_read_per_1m // 0) == 0 and
+              (.uncached_input | near(80 * 1 / 1000000)) and (.cache_read | near(32 * 0.1 / 1000000))
+             end) and
+            (if .audio_output_tokens != null then
+              .audio_output_tokens == 3 and .applied_audio_output_per_1m == 10 and
+              (.audio_output | near(3 * 10 / 1000000)) and
+              (.output | near((5 * 2 + 3 * 10) / 1000000))
+             else
+              (.audio_output // 0) == 0 and (.applied_audio_output_per_1m // 0) == 0 and
+              (.output | near(8 * 2 / 1000000))
+             end) and
+            (.cache_write | near(16 * 1.25 / 1000000)))
          end) and
         (.cost | (.total - (.uncached_input + .cache_read + .cache_write + .output) | fabs) < 0.000000000001)
       ' "$events_file" >/dev/null; then
-        echo "${protocol} 的图像或缓存 TTL 明细与计费不正确。" >&2
+        echo "${protocol} 的图像、音频或缓存 TTL 明细与计费不正确。" >&2
         return 1
       fi
     done
@@ -1831,8 +1865,8 @@ run_target() {
   fi
   log_step "聚合统计已验证：35 条基础计费记录"
   assert_token_detail_billing "$port" "$runtime_dir" "$expected_requests"
-  expected_requests=$((expected_requests + 4))
-  log_ok "图像 Token 与缓存 TTL：流式、非流式计费已验证"
+  expected_requests=$((expected_requests + 6))
+  log_ok "图像、音频 Token 与缓存 TTL：流式、非流式计费已验证"
 
   log_step "并发限制：SSE 占槽、HTTP 拦截与完成释放"
   assert_concurrency_limit "$port" "$runtime_dir" "$expected_requests"
@@ -1869,7 +1903,7 @@ run_target() {
   kill "$active_pid" >/dev/null 2>&1 || true
   wait "$active_pid" >/dev/null 2>&1 || true
   active_pid=""
-  log_ok "${host_label}：59 个上游请求（含 4 个 Token 明细请求、4 个参考价请求、1 个未定价请求和 1 个连接测试），1 次并发拦截，6 次模型拦截，4 次凭证路由，2 次凭证拦截，14 次额度拦截"
+  log_ok "${host_label}：61 个上游请求（含 6 个 Token 明细请求、4 个参考价请求、1 个未定价请求和 1 个连接测试），1 次并发拦截，6 次模型拦截，4 次凭证路由，2 次凭证拦截，14 次额度拦截"
 }
 
 log_stage "启动 dummy provider"

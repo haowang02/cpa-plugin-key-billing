@@ -36,6 +36,7 @@ openai-compatibility:
     models:
       - name: "gpt-4o"
       - name: "gpt-5.6-sol"
+      - name: "e2e-chat-audio"
       - name: "e2e-chat-to-chat-nonstream"
       - name: "e2e-chat-to-chat-stream"
       - name: "e2e-responses-to-chat-nonstream"

@@ -581,6 +581,7 @@ func TestEventFilterCountsFollowTheOtherSelections(t *testing.T) {
 func TestRequestEventTokenDetailsRoundTrip(t *testing.T) {
 	db := openTestDB(t)
 	zero, five, hour, input, read, output := int64(0), int64(5), int64(15), int64(40), int64(30), int64(8)
+	audioInput, audioRead, audioOutput := int64(25), int64(12), int64(6)
 	base := requestEvent("scope", eventStart)
 	full := base
 	full.At = eventStart.Add(1)
@@ -589,14 +590,23 @@ func TestRequestEventTokenDetailsRoundTrip(t *testing.T) {
 	full.Cost.ImageInputTokens = &input
 	full.Cost.ImageCacheReadTokens = &read
 	full.Cost.ImageOutputTokens = &output
+	full.Cost.AudioInputTokens = &audioInput
+	full.Cost.AudioCacheReadTokens = &audioRead
+	full.Cost.AudioOutputTokens = &audioOutput
 	full.Cost.CacheWrite1h = .00012
 	full.Cost.ImageInput = .00032
 	full.Cost.ImageCacheRead = .00006
 	full.Cost.ImageOutput = .000256
+	full.Cost.AudioInput = .00025
+	full.Cost.AudioCacheRead = .000036
+	full.Cost.AudioOutput = .00024
 	full.Cost.AppliedCacheWrite1hPer1M = 8
 	full.Cost.AppliedImageInputPer1M = 8
 	full.Cost.AppliedImageCacheReadPer1M = 2
 	full.Cost.AppliedImageOutputPer1M = 32
+	full.Cost.AppliedAudioInputPer1M = 10
+	full.Cost.AppliedAudioCacheReadPer1M = 3
+	full.Cost.AppliedAudioOutputPer1M = 40
 	zeros := base
 	zeros.At = eventStart.Add(2)
 	zeros.Cost.CacheWrite5mTokens = &zero
@@ -604,6 +614,9 @@ func TestRequestEventTokenDetailsRoundTrip(t *testing.T) {
 	zeros.Cost.ImageInputTokens = &zero
 	zeros.Cost.ImageCacheReadTokens = &zero
 	zeros.Cost.ImageOutputTokens = &zero
+	zeros.Cost.AudioInputTokens = &zero
+	zeros.Cost.AudioCacheReadTokens = &zero
+	zeros.Cost.AudioOutputTokens = &zero
 	mustSave(t, db, billing.NewState(), billing.Changes{NormalRequestEvents: []billing.RequestEvent{base, full, zeros}})
 	entries := mustQueryRequestEvents(t, db, billing.RequestEventQuery{}).Entries
 	for i, want := range []billing.Cost{zeros.Cost, full.Cost, base.Cost} {

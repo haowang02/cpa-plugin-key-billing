@@ -73,7 +73,7 @@ plugins:
 Restart CLIProxyAPI after installing or upgrading.
 
 > [!WARNING]
-> Back up `state_file` before upgrading. Use a new data file when upgrading from v0.8.4 or earlier.
+> Back up `state_file` before upgrading. Restore the backup if you roll back to the previous version. Use a new data file when upgrading from v0.8.4 or earlier.
 
 ## Access
 
@@ -88,6 +88,8 @@ http(s)://<CLIProxyAPI address>/v0/resource/plugins/cpa-key-billing/ui
 ### Model pricing
 
 Custom prices take precedence over reference prices. Requests to unpriced models are rejected by default. Charges are deducted from the quota in the plan's currency, using `cny_per_usd` for currency conversion.
+
+You can set separate rates for audio input, cache reads, and output. Standard rates apply when a field is blank or CPA reports no audio usage details.
 
 ### Subscription plans
 
