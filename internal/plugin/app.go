@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 
 	"cpa-key-billing/internal/billing"
 	"cpa-key-billing/internal/sqlite"
@@ -22,6 +23,7 @@ type App struct {
 	routingMu          sync.Mutex
 	directory          credentialDirectory
 	scheduler          subsetScheduler
+	schedulerReject    atomic.Bool
 	pending            map[string]pendingRouteLog
 	pendingSequence    uint64
 }
@@ -119,6 +121,7 @@ func (a *App) register(raw []byte) (Registration, error) {
 	if req.SchemaVersion >= ResponseOmitRequestBodiesSchemaVersion {
 		schemaVersion = min(req.SchemaVersion, SchemaVersion)
 	}
+	a.schedulerReject.Store(schemaVersion >= SchedulerRejectSchemaVersion)
 	return registration(schemaVersion, cfg.Enabled), nil
 }
 

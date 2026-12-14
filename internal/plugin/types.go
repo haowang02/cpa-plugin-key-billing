@@ -15,6 +15,9 @@ const (
 
 	// Hosts accept response_interceptor_omit_request_bodies from this schema on.
 	ResponseOmitRequestBodiesSchemaVersion uint32 = 13
+	// Some hosts below this schema already accept SchedulerPickResponse.Reject, but not all of them keep
+	// RejectHTTPStatus. 13 is the conservative negotiated level at which the 403 or 503 is sure to survive.
+	SchedulerRejectSchemaVersion uint32 = 13
 )
 
 // PluginID is also the library file name, the plugins.configs key and the route segment.
@@ -136,9 +139,14 @@ type SchedulerAuthCandidate struct {
 	Attributes map[string]string `json:"Attributes"`
 }
 
+// SchedulerPickResponse ends the request without a scheduling retry only when both Handled and Reject are set.
 type SchedulerPickResponse struct {
-	AuthID  string `json:"AuthID,omitempty"`
-	Handled bool   `json:"Handled"`
+	AuthID           string `json:"AuthID,omitempty"`
+	Handled          bool   `json:"Handled"`
+	Reject           bool   `json:"Reject,omitempty"`
+	RejectReason     string `json:"RejectReason,omitempty"`
+	RejectCode       string `json:"RejectCode,omitempty"`
+	RejectHTTPStatus int    `json:"RejectHTTPStatus,omitempty"`
 }
 
 type RequestCompletion struct {

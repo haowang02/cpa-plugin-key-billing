@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"testing"
 	"time"
 
@@ -102,6 +103,100 @@ func TestSchedulerFailsClosedWithoutAUsableRoutedCandidate(t *testing.T) {
 		app.SetHostCaller(func(string, any) (json.RawMessage, error) { return nil, errors.New("dummy host failure") })
 		if _, err := app.HandleMethod(MethodSchedulerPick, mustMarshal(t, schedulerRequest(scope, SchedulerAuthCandidate{ID: "a"}))); err == nil {
 			t.Fatal("scheduler picked without reading upstream credentials")
+		}
+	})
+}
+
+func TestSchedulerRejectsExplicitlyOnlyOnNegotiatedHosts(t *testing.T) {
+	app, path := newAppWithPriceAndState(t, true)
+	app.SetHostCaller(routingTestHost("a", "b"))
+	const key = "dummy-reject-key"
+	if _, err := app.store.SyncKeys([]string{key}, false); err != nil {
+		t.Fatal(err)
+	}
+	scope := billing.CallerScope(key)
+	rule := billing.RouteRule{CredentialIDs: []string{billing.CredentialFingerprint("a")}}
+	if _, err := app.store.CreateRoute(billing.Route{Name: "restricted", Rule: rule}, []string{scope}); err != nil {
+		t.Fatal(err)
+	}
+	configure := func(t *testing.T, method, strategy string, schema uint32) error {
+		t.Helper()
+		_, err := app.HandleMethod(method, mustMarshal(t, LifecycleRequest{
+			ConfigYAML:    []byte(fmt.Sprintf("enabled: true\nstate_file: %q\nrouting:\n  strategy: %s\n", path, strategy)),
+			SchemaVersion: schema,
+		}))
+		return err
+	}
+	pick := func(t *testing.T, req SchedulerPickRequest) []byte {
+		t.Helper()
+		raw, err := app.HandleMethod(MethodSchedulerPick, mustMarshal(t, req))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	// The host decodes these names, so compare the exact set of fields sent.
+	assertResult := func(t *testing.T, raw []byte, want map[string]any) {
+		t.Helper()
+		var got map[string]any
+		decodeResult(t, raw, &got)
+		if !maps.Equal(got, want) {
+			t.Fatalf("result = %v, want %v", got, want)
+		}
+	}
+	// One app serves every step in turn, so a capability kept or lost by mistake would show.
+	for _, step := range []struct {
+		name, method, strategy string
+		schema                 uint32
+		fails, reject          bool
+	}{
+		{"register at 7", MethodPluginRegister, "round-robin", 7, false, false},
+		{"failed upgrade", MethodPluginReconfigure, "invalid", 13, true, false},
+		{"reconfigure at 13", MethodPluginReconfigure, "round-robin", 13, false, true},
+		{"failed downgrade", MethodPluginReconfigure, "invalid", 7, true, true},
+		{"downgrade to 12", MethodPluginReconfigure, "round-robin", 12, false, false},
+		{"register above 13", MethodPluginRegister, "round-robin", 14, false, true},
+		{"reconfigure without a schema", MethodPluginReconfigure, "round-robin", 0, false, false},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			if err := configure(t, step.method, step.strategy, step.schema); (err != nil) != step.fails {
+				t.Fatalf("%s error = %v, want failure = %v", step.method, err, step.fails)
+			}
+			for _, want := range []struct {
+				model     string
+				shortfall routingShortfall
+			}{{"gpt-5.6", routeUnavailable}, {"unserved-model", routeNoCredential}} {
+				req := schedulerRequest(scope, SchedulerAuthCandidate{ID: "b"})
+				req.Model = want.model
+				raw, message := pick(t, req), want.shortfall.message(want.model)
+				if step.reject {
+					assertResult(t, raw, map[string]any{
+						"Handled": true, "Reject": true, "RejectReason": message,
+						"RejectCode": "no_routed_credential", "RejectHTTPStatus": float64(want.shortfall.status),
+					})
+					continue
+				}
+				var envelope Envelope
+				if err := json.Unmarshal(raw, &envelope); err != nil {
+					t.Fatal(err)
+				}
+				if envelope.OK || envelope.Error == nil || *envelope.Error != (EnvelopeError{"no_routed_credential", message, want.shortfall.status}) {
+					t.Fatalf("envelope = %s, want error %q", raw, message)
+				}
+			}
+			candidates := []SchedulerAuthCandidate{{ID: "a"}, {ID: "b"}}
+			assertResult(t, pick(t, schedulerRequest(scope, candidates...)), map[string]any{"AuthID": "a", "Handled": true})
+			unrestricted := billing.CallerScope("dummy-unrestricted-key")
+			assertResult(t, pick(t, schedulerRequest(unrestricted, candidates...)), map[string]any{"Handled": false})
+		})
+	}
+	t.Run("host failure at 13", func(t *testing.T) {
+		if err := configure(t, MethodPluginReconfigure, "round-robin", 13); err != nil {
+			t.Fatal(err)
+		}
+		app.SetHostCaller(func(string, any) (json.RawMessage, error) { return nil, errors.New("dummy host failure") })
+		if raw, err := app.HandleMethod(MethodSchedulerPick, mustMarshal(t, schedulerRequest(scope, SchedulerAuthCandidate{ID: "b"}))); err == nil {
+			t.Fatalf("internal failure returned %s, want a plugin error", raw)
 		}
 	})
 }

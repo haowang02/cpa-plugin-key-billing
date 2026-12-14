@@ -309,5 +309,12 @@ func (a *App) pickCredential(raw []byte) ([]byte, error) {
 	if !directory.serves(routing, req.Model) {
 		shortfall = routeNoCredential
 	}
-	return ErrorEnvelope("no_routed_credential", shortfall.message(req.Model), shortfall.status), nil
+	const code = "no_routed_credential"
+	if a.schedulerReject.Load() {
+		return OKEnvelope(SchedulerPickResponse{
+			Handled: true, Reject: true,
+			RejectReason: shortfall.message(req.Model), RejectCode: code, RejectHTTPStatus: shortfall.status,
+		})
+	}
+	return ErrorEnvelope(code, shortfall.message(req.Model), shortfall.status), nil
 }

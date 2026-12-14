@@ -174,8 +174,8 @@ func retryAfterSeconds(resetAt, now time.Time) int {
 	return seconds
 }
 
-// Credential selection refuses with an error envelope, which reaches request.complete only as its message; the
-// route log maps that message back to the result.
+// Credential selection refuses with a scheduler rejection, or an error envelope on older hosts. Either reaches
+// request.complete only as text containing its message; the route log maps that message back to the result.
 type routingShortfall struct {
 	result, prefix string
 	status         int
