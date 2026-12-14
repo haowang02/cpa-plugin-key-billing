@@ -110,6 +110,8 @@ http(s)://<CLIProxyAPI 地址>/v0/resource/plugins/cpa-key-billing/ui
 
 同一 Key 的模型和凭证规则分别合并生效。白名单取并集，为空时不限，黑名单优先。
 
+限制凭证时，插件独立调度。如需会话粘性，请在插件配置中开启 `routing.session-affinity`。当 CPA 提供 `parent_session_id` 时，新子会话（如 Codex Fork 和子 Agent）会优先复用同一 Key、同一调度池中仍可用的父凭证。父子会话独立绑定，子会话切换凭证不会改写父绑定。
+
 ```mermaid
 ---
 config:

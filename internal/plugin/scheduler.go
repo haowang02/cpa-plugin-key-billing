@@ -76,7 +76,25 @@ func routingPoolKey(provider, model string, routing billing.RouteRule) string {
 	return strings.ToLower(strings.TrimSpace(provider)) + "\x00" + billing.ModelWithoutThinkingSuffix(model) + "\x00" + hex.EncodeToString(sum[:])
 }
 
-func (s *subsetScheduler) pick(scope, pool, session string, candidates []SchedulerAuthCandidate, now time.Time) string {
+// CPA supplies parent_session_id in the canonical session namespace. Never
+// match it against an execution or derived ID with the same raw value.
+func schedulerSessionIDs(metadata map[string]any) (session, parent string) {
+	if id := metadataString(metadata, "canonical_session_id"); id != "" {
+		session = "canonical_session_id\x00" + id
+		if parentID := metadataString(metadata, "parent_session_id"); parentID != "" && parentID != id {
+			parent = "canonical_session_id\x00" + parentID
+		}
+		return session, parent
+	}
+	for _, name := range []string{"execution_session_id", "derived_session_id"} {
+		if id := metadataString(metadata, name); id != "" {
+			return name + "\x00" + id, ""
+		}
+	}
+	return "", ""
+}
+
+func (s *subsetScheduler) pick(scope, pool string, metadata map[string]any, candidates []SchedulerAuthCandidate, now time.Time) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	eligible := make([]SchedulerAuthCandidate, 0, len(candidates))
@@ -97,24 +115,36 @@ func (s *subsetScheduler) pick(scope, pool, session string, candidates []Schedul
 		}
 		s.removeSession(tail)
 	}
+	session, parent := schedulerSessionIDs(metadata)
 	key := sessionBindingKey{scope, pool, session}
 	useSession := s.sessionAffinity && session != "" && len(session) <= 512
 	if useSession {
-		if element := s.sessions[key]; element != nil {
+		element := s.sessions[key]
+		inherit := element == nil && parent != ""
+		if inherit {
+			element = s.sessions[sessionBindingKey{scope, pool, parent}]
+		}
+		if element != nil {
 			binding := element.Value.(*sessionBinding)
 			for _, candidate := range eligible {
-				if now.Before(binding.ExpiresAt) && candidate.ID == binding.AuthID {
+				if candidate.ID != binding.AuthID || !now.Before(binding.ExpiresAt) {
+					continue
+				}
+				if inherit {
+					s.bindSession(key, binding.AuthID, now)
+				} else {
 					binding.ExpiresAt = now.Add(s.sessionTTL)
 					s.sessionOrder.MoveToFront(element)
-					if state := s.keys[scope][pool]; state != nil {
-						state.LastUsed = now
-					}
-					return binding.AuthID
 				}
+				if state := s.keys[scope][pool]; state != nil {
+					state.LastUsed = now
+				}
+				return binding.AuthID
 			}
-			// Host eligibility, retries, or route permissions removed this credential.
-			// Replace the binding only with a candidate allowed for this request.
-			s.removeSession(element)
+			// A retry or cooldown on a child must not invalidate the parent.
+			if !inherit {
+				s.removeSession(element)
+			}
 		}
 	}
 	// Existing usable bindings outrank priority. Priority applies to cold
@@ -156,15 +186,19 @@ func (s *subsetScheduler) pick(scope, pool, session string, candidates []Schedul
 	state.LastUsed = now
 	selected := state.pick(s.strategy, highest)
 	if useSession {
-		if s.sessions == nil {
-			s.sessions = make(map[sessionBindingKey]*list.Element)
-		}
-		if len(s.sessions) >= maxSessionBindings {
-			s.removeSession(s.sessionOrder.Back())
-		}
-		s.sessions[key] = s.sessionOrder.PushFront(&sessionBinding{key, selected, now.Add(s.sessionTTL)})
+		s.bindSession(key, selected, now)
 	}
 	return selected
+}
+
+func (s *subsetScheduler) bindSession(key sessionBindingKey, id string, now time.Time) {
+	if s.sessions == nil {
+		s.sessions = make(map[sessionBindingKey]*list.Element)
+	}
+	if len(s.sessions) >= maxSessionBindings {
+		s.removeSession(s.sessionOrder.Back())
+	}
+	s.sessions[key] = s.sessionOrder.PushFront(&sessionBinding{key, id, now.Add(s.sessionTTL)})
 }
 
 func (state *subsetScheduleState) pick(strategy string, candidates []SchedulerAuthCandidate) string {
@@ -278,16 +312,6 @@ func (a *App) pickCredential(raw []byte) ([]byte, error) {
 	if !routing.RestrictsCredentials() {
 		return OKEnvelope(SchedulerPickResponse{Handled: false})
 	}
-	// CPA enriches scheduler metadata before credential selection. Do not infer a
-	// session from request IDs or from later, asynchronous usage records.
-	session := ""
-	for _, name := range []string{"canonical_session_id", "execution_session_id", "derived_session_id"} {
-		if value, ok := req.Options.Metadata[name].(string); ok && strings.TrimSpace(value) != "" {
-			// Keep different identity sources separate even when their raw values match.
-			session = name + "\x00" + strings.TrimSpace(value)
-			break
-		}
-	}
 	allowed := func(directory credentialDirectory) []SchedulerAuthCandidate {
 		return slices.DeleteFunc(slices.Clone(req.Candidates), func(candidate SchedulerAuthCandidate) bool {
 			return !directory.allows(candidate.ID, routing)
@@ -302,7 +326,7 @@ func (a *App) pickCredential(raw []byte) ([]byte, error) {
 		return nil, fmt.Errorf("Read upstream credentials: %w", err)
 	}
 	pool := routingPoolKey(req.Provider, req.Model, routing)
-	if id := a.scheduler.pick(scope, pool, session, allowed(directory), a.store.Now()); id != "" {
+	if id := a.scheduler.pick(scope, pool, req.Options.Metadata, allowed(directory), a.store.Now()); id != "" {
 		return OKEnvelope(SchedulerPickResponse{AuthID: id, Handled: true})
 	}
 	shortfall := routeUnavailable
