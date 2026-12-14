@@ -188,7 +188,7 @@ async function setAIProvidersEnabled(providers, enabled, selection = null) {
     if (generation !== sessionGeneration || (selection && (activeTableSelection !== selection || selection.context !== context)))
       throw new StaleRequestError();
     const group = (provider) => targets.get(provider.config_ref).group;
-    const save = (provider) => setConfiguredProviderEnabled(targets.get(provider.config_ref), enabled);
+    const save = (provider) => setConfiguredProviderEnabled(provider, enabled);
     if (selection)
       await selection.run(providers, save, {
         groupBy: group,

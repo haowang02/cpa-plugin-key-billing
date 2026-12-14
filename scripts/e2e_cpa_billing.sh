@@ -844,9 +844,10 @@ assert_route_credential_policy() {
   local port="$1"
   local runtime_dir="$2"
   local expected_count="$3"
-  local scope route allowed_ref body http_status response_file
-  local access_file events_file plugin_logs_file
+  local scope route allowed_ref body http_status response_file etag
+  local access_file events_file plugin_logs_file headers_file
 
+  headers_file="$runtime_dir/openai-compatibility-headers.txt"
   access_file="$runtime_dir/credential-route-access.json"
   events_file="$runtime_dir/credential-route-events.json"
   plugin_logs_file="$runtime_dir/credential-route-plugin-logs.json"
@@ -886,11 +887,18 @@ assert_route_credential_policy() {
   allowed_ref="$(jq -er 'first(.credentials[] | select(.source == "ai-providers" and .provider == "openai-compatible-route-allowed-e2e")).ref' "$access_file")"
   # The admin page syncs configured entries by their host auth index; a synced
   # entry must take the runtime identity the scheduler sees.
-  management_call GET "$port" "/v0/management/openai-compatibility" >"$runtime_dir/openai-compatibility.json"
+  management_call GET "$port" "/v8/management/config/api-keys/openai-compatibility" \
+    --dump-header "$headers_file" >"$runtime_dir/openai-compatibility.json"
+  # Conditional writes of this configuration need a strong ETag; W/ marks a weak one.
+  etag="$(awk 'tolower($1) == "etag:" {gsub(/\r/, "", $2); print $2}' "$headers_file" | tail -n 1)"
+  if [[ "$etag" != '"'?*'"' ]]; then
+    echo "v8 上游配置查询未返回强 ETag：${etag:-无}" >&2
+    return 1
+  fi
   management_call POST "$port" "/v0/management/plugins/cpa-key-billing/credentials/sync" \
     -H "Content-Type: application/json" \
-    --data "$(jq -c '{credentials: [."openai-compatibility"[] | select(.name == "route-allowed-e2e") | ."api-key-entries"[0] |
-      {config_ref: ("sha256:" + "0" * 64), provider: "openai-compatible-route-allowed-e2e", auth_index: ."auth-index", key_preview: "e2e-ro…1111"}]}' \
+    --data "$(jq -c '{credentials: [.[] | select(.name == "route-allowed-e2e") | .keys[0] |
+      {config_ref: ("sha256:" + "0" * 64), provider: "openai-compatible-route-allowed-e2e", auth_index, key_preview: "e2e-ro…1111"}]}' \
       "$runtime_dir/openai-compatibility.json")" >"$access_file"
   if ! jq -e --arg ref "$allowed_ref" '
       [.credentials[] | select(.provider == "openai-compatible-route-allowed-e2e")] |
@@ -1234,8 +1242,15 @@ assert_shared_quota() {
   local port="$1" runtime_dir="$2" key body status scope
   local api="/v0/management/plugins/cpa-key-billing"
   local keys_file="$runtime_dir/shared-keys.json"
+  local configured_keys_file="$runtime_dir/configured-keys.json"
+  # The admin page synchronizes the key array CPA's v8 configuration returns.
+  management_call GET "$port" "/v8/management/config/access/api-keys" >"$configured_keys_file"
+  if ! jq -e '. == ["e2e-downstream-key", "e2e-shared-key"]' "$configured_keys_file" >/dev/null; then
+    echo "v8 下游 Key 列表与测试配置的两条虚拟 Key 不一致。" >&2
+    return 1
+  fi
   management_call POST "$port" "$api/keys/sync" -H "Content-Type: application/json" \
-    --data '{"keys":["e2e-downstream-key","e2e-shared-key"]}' >/dev/null
+    --data "$(jq -c '{keys: .}' "$configured_keys_file")" >/dev/null
   management_call GET "$port" "$api/keys" >"$keys_file"
   management_call POST "$port" "$api/plans" -H "Content-Type: application/json" \
     --data "$(jq -c '{id:"shared-e2e", name:"Shared", shared_quota:true,
@@ -1329,7 +1344,7 @@ assert_unpriced_model_policy() {
   for enabled in true false; do
     management_call GET "$port" "/v0/management/plugins/cpa-key-billing/plugin-logs" >"$logs_file"
     previous_updates="$(jq '[.entries[] | select(.message == "Configuration updated: enabled")] | length' "$logs_file")"
-    management_call PATCH "$port" "/v0/management/plugins/cpa-key-billing/config" \
+    management_call PATCH "$port" "/v8/management/config/plugins/configs/cpa-key-billing" \
       -H "Content-Type: application/json" --data "{\"allow_unpriced_models\":$enabled}" >/dev/null
     # The host reloads configuration asynchronously; wait for the plugin to apply it.
     attempts=0
@@ -1426,8 +1441,8 @@ assert_credential_connection_test() {
   local port="$1" runtime_dir="$2" auth_index count
   local events_file="$runtime_dir/connection-test-events.json"
   local response_file="$runtime_dir/responses/connection-test.json"
-  management_call GET "$port" "/v0/management/openai-compatibility" >"$runtime_dir/connection-test-providers.json"
-  auth_index="$(jq -er '."openai-compatibility"[] | select(.name == "route-allowed-e2e") | ."api-key-entries"[0]."auth-index"' \
+  management_call GET "$port" "/v8/management/config/api-keys/openai-compatibility" >"$runtime_dir/connection-test-providers.json"
+  auth_index="$(jq -er '.[] | select(.name == "route-allowed-e2e") | .keys[0].auth_index' \
     "$runtime_dir/connection-test-providers.json")"
   management_call GET "$port" "/v0/management/plugins/cpa-key-billing/events?limit=100" >"$events_file"
   count="$(jq -er '.entries | length' "$events_file")"
@@ -1455,7 +1470,7 @@ run_target() {
   local target_dir="$run_dir/target-$index"
   local host_dir="$target_dir/host"
   local runtime_dir="$target_dir/runtime"
-  local api_key_json plugins_file prompt account_access_file account_prices_file account_events_file
+  local api_key_json plugins_file quota_file quota_filter quota_label http_status prompt account_access_file account_prices_file account_events_file
   local client upstream stream endpoint body mode extension response_file request_events_file
   local client_label upstream_label mode_label request_number requested_model billing_model upstream_models model_id
   local model_case case_name actual_upstream_model expected_credential expected_uncached expected_cache_write
@@ -1505,19 +1520,35 @@ run_target() {
   fi
 
   plugins_file="$runtime_dir/plugins.json"
-  management_call GET "$port" "/v0/management/plugins" >"$plugins_file"
+  management_call GET "$port" "/v8/management/plugins" >"$plugins_file"
   if ! jq -e '.plugins[] | select(.id == "cpa-key-billing" and .registered == true and .effective_enabled == true)' "$plugins_file" >/dev/null; then
     echo "插件未在 CLIProxyAPI ${host_label} 中注册。" >&2
     tail -n 80 "$runtime_dir/host.log" >&2 || true
     return 1
   fi
   log_step "插件已注册并启用"
-  management_call GET "$port" "/v0/management/quota/providers" >"$runtime_dir/quota-providers.json"
-  if ! jq -e '.providers[] | select(.plugin_id == "cpa-key-billing" and .supports_reset == true and (.supported_providers | index("codex")))' "$runtime_dir/quota-providers.json" >/dev/null; then
+  quota_file="$runtime_dir/quota-providers.json"
+  quota_filter='.providers[] | select(.plugin_id == "cpa-key-billing" and .supports_reset == true and (.supported_providers | index("codex")))'
+  quota_label="标准额度查询与重置能力已注册"
+  http_status="$(curl -sS --max-time 30 \
+    -H "Authorization: Bearer e2e-management-key" \
+    --output "$quota_file" \
+    --write-out '%{http_code}' \
+    "http://127.0.0.1:$port/v0/management/quota/providers")"
+  if [[ "$http_status" == "404" ]]; then
+    # v8 has no quota provider list, so hosts without v0 only report the capability per plugin.
+    quota_file="$plugins_file"
+    quota_filter='.plugins[] | select(.id == "cpa-key-billing" and .supports_quota == true and .quota_provider == "cpa-key-billing")'
+    quota_label="标准额度能力已注册（宿主无额度提供方列表，未单独校验重置能力）"
+  elif [[ "$http_status" != "200" ]]; then
+    echo "读取标准额度能力失败，HTTP ${http_status}。" >&2
+    return 1
+  fi
+  if ! jq -e "$quota_filter" "$quota_file" >/dev/null; then
     echo "插件标准额度能力未注册。" >&2
     return 1
   fi
-  log_step "标准额度查询与重置能力已注册"
+  log_step "$quota_label"
 
   assert_headless_price_admission "$port" "$runtime_dir"
   account_call "$port" "/v1/models" >"$runtime_dir/models.json"

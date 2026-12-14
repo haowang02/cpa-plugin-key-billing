@@ -54,10 +54,11 @@ function refreshSelectedAuthQuotas(files) {
 }
 
 function authFileMeta(file) {
+  const plan = authFilePlan(file);
   return el(
     "div",
     { class: "credential-meta" },
-    file.quota?.plan && authPlanTag(file.category, file.quota.plan),
+    plan && authPlanTag(file.category, plan),
     authPlanExpiryTag(file),
     credentialRoutingTag(file),
     file.unavailable && el("span", { class: "tag bad", text: m("ui.unavailable") })
@@ -73,7 +74,7 @@ const AUTH_PLAN_TONES = {
     ok: ["go"],
     business: ["business", "enterprise", "enterpriseautomation"]
   },
-  claude: { premium: ["max"], info: ["pro"], business: ["team"] },
+  claude: { premium: ["max"], info: ["pro"], business: ["team", "enterprise"] },
   antigravity: { elite: ["ultra20"], premium: ["ultra5"], info: ["pro"], ok: ["plus"] },
   xai: { premium: ["paid"] }
 };
@@ -151,10 +152,28 @@ function authFileActions(account) {
   ];
 }
 
+const CLAUDE_ORGANIZATION_PLANS = new Map([
+  ["claude_pro", "Pro"],
+  ["claude_max", "Max"],
+  ["claude_team", "Team"],
+  ["claude_enterprise", "Enterprise"]
+]);
+
+// A queried quota names the plan best; the organization type stands in for it on the administrator's page only.
+function authFilePlan(file) {
+  return file.quota?.plan || (file.category === "claude" && CLAUDE_ORGANIZATION_PLANS.get(file.organization_type)) || null;
+}
+
 async function readCPAAuthSubscriptions() {
   try {
-    const result = await api("GET", "/v0/management/auth-files", null, { keepSessionOnForbidden: true });
-    return new Map(result.files.map((file) => [file.auth_index, Date.parse(file.id_token?.chatgpt_subscription_active_until)]));
+    const opts = { keepSessionOnForbidden: true };
+    const { payload } = await readManagement("credentials", () => api("GET", "/v0/management/auth-files", null, opts), opts);
+    return new Map(
+      payload.files.map((file) => [
+        file.auth_index,
+        { until: Date.parse(file.id_token?.chatgpt_subscription_active_until), organizationType: file.organization_type }
+      ])
+    );
   } catch (err) {
     if (err instanceof AuthError || err instanceof StaleRequestError) throw err;
     return new Map();
@@ -172,11 +191,15 @@ function readAuthFiles(account, reload = false) {
         account ? accountAPI(path) : plugin("GET", path),
         account ? null : readCPAAuthSubscriptions()
       ]);
-      return result.files.map((file) => ({
-        ...file,
-        subscription_until: subscriptions?.get(file.auth_index),
-        usage_query: { auth_index: file.auth_index, ...range }
-      }));
+      return result.files.map((file) => {
+        const subscription = subscriptions?.get(file.auth_index);
+        return {
+          ...file,
+          subscription_until: subscription?.until,
+          organization_type: subscription?.organizationType,
+          usage_query: { auth_index: file.auth_index, ...range }
+        };
+      });
     },
     reload
   );
@@ -209,7 +232,7 @@ function filteredAuthFiles(account) {
     if (!matchesStatus(status, file.disabled)) return false;
     if (category && file.category !== category) return false;
     if (!term) return true;
-    return [file.note, file.name, file.title, file.quota?.plan, file.category].some((value) =>
+    return [file.note, file.name, file.title, authFilePlan(file), file.category].some((value) =>
       String(value || "").toLocaleLowerCase().includes(term)
     );
   });
@@ -315,9 +338,9 @@ function editAuthFile(file) {
     m("ui.edit_auth_file"),
     file,
     async (changes) => {
-      try { await api("PATCH", "/v0/management/auth-files/fields", { name: file.name, ...changes }); } finally {
-        await readAuthFiles(false, true);
-      }
+      try {
+        await api("PATCH", await managementPath("credentials/fields", "auth-files/fields"), { name: file.name, ...changes });
+      } finally { await readAuthFiles(false, true); }
     },
     { weightEditable: file.weight != null }
   );
@@ -331,7 +354,7 @@ async function patchAuthFileStatus(file, enabled) {
   renderAuthFiles(false);
   try {
     const body = { name: file.name, auth_index: file.auth_index, disabled: !enabled };
-    await api("PATCH", "/v0/management/auth-files/status", body);
+    await api("PATCH", await managementPath("credentials/status", "auth-files/status"), body);
   } catch (error) {
     owner.authStatusSubmissions.delete(file.auth_index);
     file.disabled = enabled;

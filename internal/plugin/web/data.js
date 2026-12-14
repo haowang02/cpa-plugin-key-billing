@@ -487,8 +487,10 @@ async function fetchModelPrices(models, account) {
 }
 
 async function fetchConfiguredAPIKeys() {
-  const result = await api("GET", "/v0/management/api-keys", null);
-  return result["api-keys"] || [];
+  const { payload } = await readManagement("config/access/api-keys", () => readLegacyList("api-keys"), { unset: [] });
+  if (!requireArray(payload, "API Key").every((key) => typeof key === "string"))
+    throw new UIError(m("ui.invalid_response_for_value", { v0: "API Key" }));
+  return payload;
 }
 
 // The plugin's /v1/models applies the key's routing rules; management lists every model.

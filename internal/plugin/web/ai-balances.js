@@ -120,7 +120,8 @@ async function upstreamBalanceJSON(provider, url) {
     url,
     header: { Authorization: "Bearer $TOKEN$", Accept: "application/json" }
   };
-  const result = await api("POST", "/v0/management/api-call", request, { timeoutMS: AI_BALANCE_TIMEOUT_MS });
+  const path = await managementPath("requests/api-call", "api-call");
+  const result = await api("POST", path, request, { timeoutMS: AI_BALANCE_TIMEOUT_MS });
   if (!(result.status_code >= 200 && result.status_code < 300)) {
     throw new UIError(m("ui.upstream_returned_http_value", { v0: result.status_code }));
   }

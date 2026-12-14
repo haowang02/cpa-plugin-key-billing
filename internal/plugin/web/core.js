@@ -185,13 +185,69 @@ async function api(method, path, body, opts) {
           : m("ui.server_error_http_value", { v0: resp.status }))
     );
     error.status = resp.status;
+    error.code = typeof payload?.error === "string" ? payload.error : "";
     throw error;
   }
-  return payload;
+  return opts?.withETag ? { payload, etag: resp.headers.get("ETag") } : payload;
 }
 
 const plugin = (method, path, body, opts) => api(method, PLUGIN_BASE + path, body, opts);
 const accountAPI = (path, opts) => api("GET", ACCOUNT_BASE + path, null, opts);
+
+let managementSession = null;
+
+// v8 stays undefined until a read settles it. Hosts always serve v0, so one missing v8 route keeps the session on v0.
+function currentManagementSession() {
+  if (managementSession?.generation !== sessionGeneration)
+    managementSession = { generation: sessionGeneration, v8: undefined, probe: null };
+  return managementSession;
+}
+
+async function probeManagementV8(session) {
+  try {
+    const result = await api("GET", "/v8/management/credentials?page=1&page_size=1", null, { keepSessionOnForbidden: true });
+    requireArray(result?.files, m("ui.auth_files"));
+    session.v8 ??= true;
+  } catch (error) {
+    if (error.status !== 404) throw error;
+    session.v8 = false;
+  } finally { session.probe = null; }
+  return session.v8;
+}
+
+async function managementV8() {
+  const session = currentManagementSession();
+  return session.v8 ?? (session.probe ??= probeManagementV8(session));
+}
+
+// Writes follow the version the reads settled on and are never retried on the other one.
+async function managementPath(path, legacyPath) {
+  return (await managementV8()) ? "/v8/management/" + path : "/v0/management/" + legacyPath;
+}
+
+// Only a missing v8 route falls back to v0. A config node passes the value that stands for "not set".
+async function readManagement(path, readLegacy, { unset, ...opts } = {}) {
+  const session = currentManagementSession();
+  if (session.v8 !== false) {
+    try {
+      const result = await api("GET", "/v8/management/" + path, null, { ...opts, withETag: true });
+      session.v8 ??= true;
+      return { v8: true, ...result };
+    } catch (error) {
+      if (error.status !== 404) throw error;
+      // CPA answers not_found for an unset node, but a v0-only panel may word its 404 the same way.
+      if (unset !== undefined && error.code === "not_found" && (await managementV8())) return { v8: true, payload: unset, etag: null };
+      session.v8 = false;
+    }
+  }
+  return { v8: false, payload: await readLegacy(), etag: null };
+}
+
+// v0 reports an empty list as null, while a missing field is an unexpected response.
+async function readLegacyList(field) {
+  const result = await api("GET", "/v0/management/" + field, null);
+  return result?.[field] === null ? [] : requireArray(result?.[field], field);
+}
 
 async function settleLoads(tasks) {
   const results = await Promise.allSettled(tasks);

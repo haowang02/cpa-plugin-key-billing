@@ -52,7 +52,7 @@ EOF
 echo "==> Checking plugin status"
 for _ in {1..20}; do
   if printf 'Authorization: Bearer %s\n' "$CPA_MANAGEMENT_PASSWORD" |
-    curl -fsS --connect-timeout 10 --max-time 30 --header @- "${CPA_BASE_URL%/}/v0/management/plugins" 2>/dev/null |
+    curl -fsS --connect-timeout 10 --max-time 30 --header @- "${CPA_BASE_URL%/}/v8/management/plugins" 2>/dev/null |
     jq -e --arg id "$id" --arg target "$target" --arg version "$version" \
       '.plugins[] | select(.id == $id and .registered and .effective_enabled and .metadata.version == $version and (.path | endswith("/" + $target))) | {id, version: .metadata.version, registered, effective_enabled}'; then
     exit 0
