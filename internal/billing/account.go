@@ -1,6 +1,8 @@
 package billing
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -31,16 +33,36 @@ type UsageEvent struct {
 	At                   time.Time
 }
 
-func (s *Store) RecordUsage(event UsageEvent) {
-	s.recordUsage(event, nil)
+// RecordUsage ignores an execution it already holds; on error nothing is recorded or charged.
+func (s *Store) RecordUsage(event UsageEvent) error {
+	return s.recordUsage(event, nil)
 }
 
-func (s *Store) RecordUsageError(event UsageEvent, failure RequestError) {
-	s.recordUsage(event, &failure)
+func (s *Store) RecordUsageError(event UsageEvent, failure RequestError) error {
+	return s.recordUsage(event, &failure)
 }
 
-func (s *Store) recordUsage(event UsageEvent, failure *RequestError) {
+// Called with mu held. Pending events are checked first: storage does not hold them yet.
+func (s *Store) usageRecorded(scope, requestID string) (bool, error) {
+	if requestID == "" {
+		return false, nil
+	}
+	matches := func(event RequestEvent) bool {
+		return event.Scope == scope && event.Execution != nil && event.Execution.RequestID == requestID
+	}
+	if slices.ContainsFunc(s.dirty.NormalRequestEvents, matches) ||
+		slices.ContainsFunc(s.dirty.RequestErrorEvents, func(event RequestErrorEvent) bool { return matches(event.Event) }) {
+		return true, nil
+	}
+	if s.repo == nil {
+		return false, nil
+	}
+	return s.repo.HasRequestEvent(scope, requestID)
+}
+
+func (s *Store) recordUsage(event UsageEvent, failure *RequestError) error {
 	scope := strings.TrimSpace(event.Scope)
+	event.Execution.RequestID = strings.TrimSpace(event.Execution.RequestID)
 	provider := strings.TrimSpace(event.Provider)
 	authType := strings.ToLower(strings.TrimSpace(event.AuthType))
 	effectiveTier := strings.TrimSpace(event.EffectiveServiceTier)
@@ -59,7 +81,12 @@ func (s *Store) recordUsage(event UsageEvent, failure *RequestError) {
 
 	cost := ComputeCost(price, event.Breakdown)
 	missingCycleTime := false
+	var recorded bool
+	var errLookup error
 	updateResult(s, func(state *State) (struct{}, Changes) {
+		if recorded, errLookup = s.usageRecorded(scope, event.Execution.RequestID); recorded || errLookup != nil {
+			return struct{}{}, Changes{}
+		}
 		// Codex runs fast mode exactly when the outbound request asks for priority; its response reports another tier.
 		if s.cfg.CodexFastModeBilling && price.Source != PriceSourceNone && event.Breakdown.Billable() &&
 			strings.EqualFold(provider, "codex") && authType == "oauth" && strings.EqualFold(effectiveTier, "priority") {
@@ -124,6 +151,12 @@ func (s *Store) recordUsage(event UsageEvent, failure *RequestError) {
 		}
 		return struct{}{}, changes
 	})
+	if errLookup != nil {
+		return fmt.Errorf("Check for recorded usage: %w", errLookup)
+	}
+	if recorded {
+		return nil
+	}
 	if missingCycleTime {
 		s.AddPluginLog(PluginLogError, "Usage record has no request time; preserving the event without deducting quota")
 	}
@@ -133,4 +166,5 @@ func (s *Store) recordUsage(event UsageEvent, failure *RequestError) {
 			billingModel, cost.Total, cost.AppliedInputPer1M, cost.AppliedOutputPer1M,
 			cost.AppliedCacheReadPer1M, cost.AppliedCacheWritePer1M)
 	}
+	return nil
 }

@@ -48,10 +48,14 @@ func (a *App) handleUsage(raw []byte) ([]byte, error) {
 		Breakdown:            usageBreakdown(record),
 		At:                   at,
 	}
+	var errRecord error
 	if record.Failed {
-		a.store.RecordUsageError(event, usageFailureDetails(record.Failure))
+		errRecord = a.store.RecordUsageError(event, usageFailureDetails(record.Failure))
 	} else {
-		a.store.RecordUsage(event)
+		errRecord = a.store.RecordUsage(event)
+	}
+	if errRecord != nil {
+		return nil, fmt.Errorf("Record usage: %w", errRecord)
 	}
 	return OKEnvelope(struct{}{})
 }

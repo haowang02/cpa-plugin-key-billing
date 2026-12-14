@@ -7,6 +7,8 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,17 +72,21 @@ func billUsage(t *testing.T, app *App, uncached, cacheRead, cacheWrite, output, 
 	})
 }
 
-func requestEventCost(t *testing.T, app *App) (float64, int64) {
-	t.Helper()
+func requestEventCostForEntries(entries []billing.RequestEventRow) (float64, int64) {
 	var cost float64
 	var requests int64
-	for _, entry := range requestEventEntries(t, app) {
+	for _, entry := range entries {
 		if entry.Scope == flowScope() && (!entry.Failed || entry.AccountingQuality != "") {
 			cost += entry.Cost.Total
 			requests++
 		}
 	}
 	return cost, requests
+}
+
+func requestEventCost(t *testing.T, app *App) (float64, int64) {
+	t.Helper()
+	return requestEventCostForEntries(requestEventEntries(t, app))
 }
 
 func assertCostClose(t *testing.T, got, want float64) {
@@ -232,6 +238,168 @@ func TestUsageHandleBillsTheSuccessfulRetryAttemptOnce(t *testing.T) {
 		if entry.Endpoint != "/v1/responses" || entry.Transport != "websocket" || entry.Stream == nil || !*entry.Stream {
 			t.Fatalf("retry lost its request origin: %+v", entry)
 		}
+	}
+}
+
+func TestUsageHandleBillsARedeliveredExecutionOnce(t *testing.T) {
+	var db *sqlite.DB
+	statePath := filepath.Join(t.TempDir(), "state.db")
+	app := newApp(billing.NewStore(func(path string) (billing.Repository, error) {
+		var err error
+		db, err = sqlite.Open(path, quotaHeaderReport)
+		return db, err
+	}, nil))
+	t.Cleanup(app.Shutdown)
+	if _, err := app.HandleMethod(MethodPluginRegister, mustMarshal(t, LifecycleRequest{
+		ConfigYAML: []byte("enabled: true\nstate_file: \"" + statePath + "\"\n"),
+	})); err != nil {
+		t.Fatalf("plugin.register error = %v", err)
+	}
+	cacheRead, cacheWrite := 0.1, 1.25
+	if _, err := app.store.UpsertPrice(billing.CustomPrice{
+		ModelID: flowModel, PriceRates: billing.PriceRates{InputPer1M: 1, OutputPer1M: 2, CacheReadPer1M: &cacheRead, CacheWritePer1M: &cacheWrite},
+	}); err != nil {
+		t.Fatalf("UpsertPrice error = %v", err)
+	}
+	if _, err := app.store.SyncKeys([]string{testAPIKey}, false); err != nil {
+		t.Fatalf("SyncKeys error = %v", err)
+	}
+	if _, err := app.store.CreatePlanWithBindings(billing.Plan{
+		ID: "p", Name: "Plan", Windows: []billing.QuotaWindow{{Name: "额度", Amount: 1, TokenLimit: 20000, RequestLimit: 10, PeriodSeconds: 86400}},
+	}, []string{flowScope()}); err != nil {
+		t.Fatalf("CreatePlanWithBindings error = %v", err)
+	}
+	admit(t, app, "openai", "/v1/chat/completions")
+
+	assertQuota := func(wantAmount float64, wantTokens, wantRequests int64) {
+		t.Helper()
+		key, ok := app.store.KeyViewForScope(flowScope())
+		if !ok || len(key.Windows) != 1 || len(key.Windows[0].Dimensions) != 3 {
+			t.Fatalf("key quota = %+v, ok = %v", key, ok)
+		}
+		for _, dim := range key.Windows[0].Dimensions {
+			switch dim.Metric {
+			case billing.QuotaAmount:
+				used, err := dim.Used.Float64()
+				if err != nil {
+					t.Fatalf("amount used = %q: %v", dim.Used, err)
+				}
+				assertCostClose(t, used, wantAmount)
+			case billing.QuotaTokens:
+				if used, err := dim.Used.Int64(); err != nil || used != wantTokens {
+					t.Fatalf("tokens used = %q, err = %v, want %d", dim.Used, err, wantTokens)
+				}
+			case billing.QuotaRequests:
+				if used, err := dim.Used.Int64(); err != nil || used != wantRequests {
+					t.Fatalf("requests used = %q, err = %v, want %d", dim.Used, err, wantRequests)
+				}
+			}
+		}
+	}
+	success := UsageRecord{
+		RequestID: "execution-1", TraceID: "shared-trace", SelectionID: json.RawMessage(`"` + testSelectionID + `"`),
+		Provider: "codex", Model: flowModel, Alias: flowModel, APIKey: testAPIKey, RequestedAt: app.store.Now(),
+		Detail: UsageDetail{InputTokens: 1000, OutputTokens: 500, TotalTokens: 1500},
+	}
+	failedRedelivery := success
+	failedRedelivery.Failed = true
+	failedRedelivery.Failure = UsageFailure{StatusCode: 502, Body: "redelivered failure"}
+
+	failedExec := failedRedelivery
+	failedExec.RequestID = "execution-failed"
+	succeededAfterFailure := failedExec
+	succeededAfterFailure.Failed = false
+	succeededAfterFailure.Failure = UsageFailure{}
+
+	secondExec := success
+	secondExec.RequestID = "execution-2"
+	withoutID := success
+	withoutID.RequestID = ""
+	otherScope := success
+	otherScope.APIKey = "sk-test-other-scope-0002"
+
+	for i, step := range []struct {
+		name          string
+		records       []UsageRecord
+		cost          float64
+		flowReqs      int64
+		events        int
+		errors        int
+		tokens        int64
+		quotaRequests int64
+	}{
+		{
+			name: "success redeliveries", records: []UsageRecord{success, success, failedRedelivery},
+			cost: 0.002, flowReqs: 1, events: 1, errors: 0, tokens: 1500, quotaRequests: 1,
+		},
+		{
+			name: "failed redeliveries", records: []UsageRecord{failedExec, failedExec, succeededAfterFailure},
+			cost: 0.004, flowReqs: 2, events: 2, errors: 1, tokens: 3000, quotaRequests: 1,
+		},
+		{
+			name: "new and empty request id", records: []UsageRecord{secondExec, withoutID, withoutID},
+			cost: 0.01, flowReqs: 5, events: 5, errors: 1, tokens: 7500, quotaRequests: 4,
+		},
+		{
+			name: "other caller scope", records: []UsageRecord{otherScope},
+			cost: 0.01, flowReqs: 5, events: 6, errors: 1, tokens: 7500, quotaRequests: 4,
+		},
+	} {
+		for _, rec := range step.records {
+			publishUsageRecord(t, app, rec)
+		}
+		entries := requestEventEntries(t, app)
+		if len(entries) != step.events {
+			t.Fatalf("%s: entries = %d, want %d", step.name, len(entries), step.events)
+		}
+		if i == 0 && (entries[0].Execution == nil || entries[0].Execution.SelectionID != testSelectionID) {
+			t.Fatalf("%s: entries = %+v", step.name, entries)
+		}
+		cost, reqs := requestEventCostForEntries(entries)
+		assertCostClose(t, cost, step.cost)
+		if reqs != step.flowReqs {
+			t.Fatalf("%s: flow requests = %d, want %d", step.name, reqs, step.flowReqs)
+		}
+		if errs, err := app.store.RequestErrors(billing.RequestErrorQuery{}); err != nil || len(errs.Entries) != step.errors {
+			t.Fatalf("%s: request errors = %d, err = %v, want %d", step.name, len(errs.Entries), err, step.errors)
+		}
+		assertQuota(step.cost, step.tokens, step.quotaRequests)
+	}
+
+	// A storage lookup failure returns a non-sensitive error without recording events, errors, or quota.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, failed := range []bool{false, true} {
+		probe := success
+		probe.RequestID = "execution-lookup-error"
+		probe.AuthType, probe.AuthID, probe.Source = "apikey", "dummy-auth-secret", "sk-upstream-secret-0001"
+		probe.Failed = failed
+		if failed {
+			probe.Failure = UsageFailure{StatusCode: 502, Body: "dummy-failure-secret"}
+		}
+		raw, err := app.HandleMethod(MethodUsageHandle, mustMarshal(t, probe))
+		if err == nil || raw != nil {
+			t.Fatalf("failed=%v: HandleMethod = (%s, %v), want lookup error", failed, raw, err)
+		}
+		for _, secret := range []string{testAPIKey, flowScope(), probe.RequestID, probe.AuthID, probe.Source, "dummy-failure-secret", statePath} {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("lookup error leaked %q: %v", secret, err)
+			}
+		}
+	}
+	assertQuota(0.01, 7500, 4)
+
+	reopened, err := sqlite.Open(statePath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if events, err := reopened.RequestEvents(billing.RequestEventQuery{}, time.Time{}); err != nil || len(events.Entries) != 6 {
+		t.Fatalf("persisted events = %d, err = %v, want 6", len(events.Entries), err)
+	}
+	if errs, err := reopened.RequestErrors(billing.RequestErrorQuery{}, time.Time{}); err != nil || len(errs.Entries) != 1 {
+		t.Fatalf("persisted errors = %d, err = %v, want 1", len(errs.Entries), err)
 	}
 }
 

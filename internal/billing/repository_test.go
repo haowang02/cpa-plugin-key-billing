@@ -15,7 +15,21 @@ type memoryRepository struct {
 	requestErrors   []RequestErrorEvent
 	pluginLogs      []PluginLog
 	fail            error
+	lookupFail      error
+	lookups         int
 	closeFail       error
+}
+
+func (r *memoryRepository) HasRequestEvent(scope, requestID string) (bool, error) {
+	r.lookups++
+	if r.lookupFail != nil {
+		return false, r.lookupFail
+	}
+	matches := func(event RequestEvent) bool {
+		return event.Scope == scope && event.Execution != nil && event.Execution.RequestID == requestID
+	}
+	return slices.ContainsFunc(r.requestEvents, matches) ||
+		slices.ContainsFunc(r.requestErrors, func(event RequestErrorEvent) bool { return matches(event.Event) }), nil
 }
 
 func (r *memoryRepository) CredentialUsageStats([]string, string, time.Time, time.Time, ExchangeRate) (map[string]CredentialUsageStats, error) {

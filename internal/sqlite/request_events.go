@@ -67,6 +67,21 @@ func appendRequestEvent(tx *sql.Tx, entry billing.RequestEvent) (int64, error) {
 	return id, nil
 }
 
+// Execution lookups and their expression index must use the same expression; malformed metadata has no ID.
+// Unary + keeps SQLite on the request_id index instead of scanning a scope's history; both stored scope
+// values and the bound parameter are TEXT, so removing column affinity does not change comparison semantics.
+const eventRequestIDSQL = "(CASE WHEN json_valid(execution_json) THEN json_extract(execution_json, '$.request_id') END)"
+
+const hasRequestEventSQL = "SELECT EXISTS (SELECT 1 FROM request_events WHERE " + eventRequestIDSQL + " = ? AND +scope = ?)"
+
+func (d *DB) HasRequestEvent(scope, requestID string) (bool, error) {
+	var exists bool
+	if err := d.db.QueryRow(hasRequestEventSQL, requestID, scope).Scan(&exists); err != nil {
+		return false, fmt.Errorf("Look up request event: %w", err)
+	}
+	return exists, nil
+}
+
 func (d *DB) requestEventCount() (int, error) {
 	var count int
 	if err := d.db.QueryRow("SELECT count(*) FROM request_events").Scan(&count); err != nil {

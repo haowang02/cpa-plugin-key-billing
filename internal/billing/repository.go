@@ -13,6 +13,7 @@ type Repository interface {
 	DeletePrice(modelID string) error
 
 	EventKeys(from, to, since time.Time) ([]EventKey, error)
+	HasRequestEvent(scope, requestID string) (bool, error)
 	RequestEvents(query RequestEventQuery, since time.Time) (RequestEventView, error)
 	ClearRequestEvents(before time.Time) (int, error)
 	RequestErrors(query RequestErrorQuery, since time.Time) (RequestErrorView, error)

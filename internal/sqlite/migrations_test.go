@@ -874,7 +874,7 @@ func TestV18ExecutionMetadataMigrationPreservesAllEvents(t *testing.T) {
 	failed := billing.RequestEvent{At: eventStart.Add(time.Second), Scope: "scope", Failed: true}
 	mustSave(t, database, billing.NewState(), billing.Changes{NormalRequestEvents: []billing.RequestEvent{normal, zero}, RequestErrorEvents: []billing.RequestErrorEvent{{Event: failed, Error: billing.RequestError{StatusCode: 502, Body: "preserved failure"}}}})
 	downgradeToV19(t, database)
-	if _, err := database.db.Exec("ALTER TABLE request_events DROP COLUMN execution_json; PRAGMA user_version=18;"); err != nil {
+	if _, err := database.db.Exec("DROP INDEX request_events_request_id; ALTER TABLE request_events DROP COLUMN execution_json; PRAGMA user_version=18;"); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.Close(); err != nil {
