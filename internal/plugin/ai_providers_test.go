@@ -133,7 +133,7 @@ func TestConfigCredentialSyncSurvivesRestartAndRollsBack(t *testing.T) {
 		app.Shutdown()
 		app = newTestApp(t)
 		t.Cleanup(app.Shutdown)
-		if err := app.configure(configuration); err != nil {
+		if _, err := app.register(configuration); err != nil {
 			t.Fatal(err)
 		}
 		app.SetHostCaller(hostDirectoryCaller(
@@ -159,7 +159,7 @@ func TestConfigCredentialSyncSurvivesRestartAndRollsBack(t *testing.T) {
 		t.Fatalf("host credentials and config snapshot were not merged: %+v", inventory)
 	}
 	before := credentialInventory(app.credentialViews())
-	if err := app.configure(configuration); err != nil {
+	if _, err := app.register(configuration); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(credentialInventory(app.credentialViews()), before) {
@@ -207,13 +207,13 @@ func TestConfigCredentialSyncSurvivesRestartAndRollsBack(t *testing.T) {
 		inventory[0].DisplayName != "sk-new…5678" || !inventory[0].Disabled || inventory[0].Status != "disabled" {
 		t.Fatalf("replacement after restart = %+v", inventory)
 	}
-	if err := app.configure(mustMarshal(t, LifecycleRequest{ConfigYAML: testConfigYAML(t, true)})); err != nil {
+	if _, err := app.register(mustMarshal(t, LifecycleRequest{ConfigYAML: testConfigYAML(t, true)})); err != nil {
 		t.Fatal(err)
 	}
 	if len(app.credentialViews()) != 0 || len(app.store.ConfigCredentials()) != 0 {
 		t.Fatal("old config credentials survived a database switch")
 	}
-	if err := app.configure(configuration); err != nil {
+	if _, err := app.register(configuration); err != nil {
 		t.Fatal(err)
 	}
 	if inventory := credentialInventory(app.credentialViews()); len(inventory) != 1 || inventory[0].Ref != ref || !inventory[0].Disabled {

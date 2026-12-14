@@ -61,11 +61,12 @@ func (a *App) HandleMethod(method string, request []byte) (response []byte, err 
 	}()
 	switch method {
 	case MethodPluginRegister, MethodPluginReconfigure:
-		if errConfigure := a.configure(request); errConfigure != nil {
-			a.store.AddPluginLog(billing.PluginLogError, "Failed to apply plugin configuration: %v", errConfigure)
-			return nil, errConfigure
+		registration, errRegister := a.register(request)
+		if errRegister != nil {
+			a.store.AddPluginLog(billing.PluginLogError, "Failed to apply plugin configuration: %v", errRegister)
+			return nil, errRegister
 		}
-		return OKEnvelope(a.registration())
+		return OKEnvelope(registration)
 	case MethodRequestInterceptBefore:
 		return a.interceptBeforeAuth(request)
 	case MethodRequestInterceptAfter:
@@ -97,30 +98,34 @@ func (a *App) Shutdown() {
 	a.store.Close()
 }
 
-func (a *App) configure(raw []byte) error {
+func (a *App) register(raw []byte) (Registration, error) {
 	var req LifecycleRequest
 	if len(raw) > 0 {
 		if errUnmarshal := json.Unmarshal(raw, &req); errUnmarshal != nil {
-			return fmt.Errorf("Parse plugin lifecycle request: %w", errUnmarshal)
+			return Registration{}, fmt.Errorf("Parse plugin lifecycle request: %w", errUnmarshal)
 		}
 	}
 	cfg, errDecode := billing.DecodeConfig(req.ConfigYAML)
 	if errDecode != nil {
-		return errDecode
+		return Registration{}, errDecode
 	}
 	if errConfigure := a.store.Configure(cfg); errConfigure != nil {
-		return errConfigure
+		return Registration{}, errConfigure
 	}
 	a.scheduler.configure(cfg.Routing, cfg.Enabled)
 	// Refresh records its result; a download failure does not disable custom prices.
 	_, _ = a.store.EnsureReferencePrices()
-	return nil
+	schemaVersion := MinSchemaVersion
+	if req.SchemaVersion >= ResponseOmitRequestBodiesSchemaVersion {
+		schemaVersion = min(req.SchemaVersion, SchemaVersion)
+	}
+	return registration(schemaVersion, cfg.Enabled), nil
 }
 
-func (a *App) registration() Registration {
+func registration(schemaVersion uint32, enabled bool) Registration {
 	defaults := billing.DefaultConfig()
 	return Registration{
-		SchemaVersion: SchemaVersion,
+		SchemaVersion: schemaVersion,
 		Metadata: Metadata{
 			Name:             PluginName,
 			Version:          Version,
@@ -185,16 +190,17 @@ func (a *App) registration() Registration {
 			},
 		},
 		Capabilities: Capabilities{
-			RequestInterceptor:               true,
-			RequestInterceptorOmitBodyBefore: true,
-			RequestInterceptorOmitBodyAfter:  true,
-			ResponseInterceptor:              a.store.Enabled(),
-			RequestLifecyclePlugin:           true,
-			UsagePlugin:                      true,
-			ManagementAPI:                    true,
-			Scheduler:                        true,
-			SchedulerAcrossPriorities:        true,
-			QuotaProvider:                    true,
+			RequestInterceptor:                   true,
+			RequestInterceptorOmitBodyBefore:     true,
+			RequestInterceptorOmitBodyAfter:      true,
+			ResponseInterceptor:                  enabled,
+			ResponseInterceptorOmitRequestBodies: enabled && schemaVersion >= ResponseOmitRequestBodiesSchemaVersion,
+			RequestLifecyclePlugin:               true,
+			UsagePlugin:                          true,
+			ManagementAPI:                        true,
+			Scheduler:                            true,
+			SchedulerAcrossPriorities:            true,
+			QuotaProvider:                        true,
 		},
 	}
 }

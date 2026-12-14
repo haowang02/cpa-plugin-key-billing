@@ -7,9 +7,14 @@ import (
 	"time"
 )
 
+// The host rejects a plugin that declares a newer schema than its own.
 const (
-	ABIVersion    uint32 = 1
-	SchemaVersion uint32 = 7
+	ABIVersion       uint32 = 1
+	MinSchemaVersion uint32 = 7
+	SchemaVersion    uint32 = 13
+
+	// Hosts accept response_interceptor_omit_request_bodies from this schema on.
+	ResponseOmitRequestBodiesSchemaVersion uint32 = 13
 )
 
 // PluginID is also the library file name, the plugins.configs key and the route segment.
@@ -57,6 +62,12 @@ const (
 	SourcePluginHostModelCallback = "plugin_host_model_callback"
 )
 
+const (
+	ResponseKindExecution   = "execution"
+	ResponseKindCountTokens = "count_tokens"
+	ResponseKindModelList   = "model_list"
+)
+
 type Envelope struct {
 	OK     bool            `json:"ok"`
 	Result json.RawMessage `json:"result,omitempty"`
@@ -70,7 +81,8 @@ type EnvelopeError struct {
 }
 
 type LifecycleRequest struct {
-	ConfigYAML []byte `json:"config_yaml"`
+	ConfigYAML    []byte `json:"config_yaml"`
+	SchemaVersion uint32 `json:"schema_version"`
 }
 
 type Registration struct {
@@ -96,16 +108,17 @@ type ConfigField struct {
 }
 
 type Capabilities struct {
-	RequestInterceptor               bool `json:"request_interceptor"`
-	RequestInterceptorOmitBodyBefore bool `json:"request_interceptor_omit_body_before"`
-	RequestInterceptorOmitBodyAfter  bool `json:"request_interceptor_omit_body_after"`
-	ResponseInterceptor              bool `json:"response_interceptor"`
-	RequestLifecyclePlugin           bool `json:"request_lifecycle_plugin"`
-	UsagePlugin                      bool `json:"usage_plugin"`
-	ManagementAPI                    bool `json:"management_api"`
-	Scheduler                        bool `json:"scheduler"`
-	SchedulerAcrossPriorities        bool `json:"scheduler_across_priorities"`
-	QuotaProvider                    bool `json:"quota_provider"`
+	RequestInterceptor                   bool `json:"request_interceptor"`
+	RequestInterceptorOmitBodyBefore     bool `json:"request_interceptor_omit_body_before"`
+	RequestInterceptorOmitBodyAfter      bool `json:"request_interceptor_omit_body_after"`
+	ResponseInterceptor                  bool `json:"response_interceptor"`
+	ResponseInterceptorOmitRequestBodies bool `json:"response_interceptor_omit_request_bodies,omitempty"`
+	RequestLifecyclePlugin               bool `json:"request_lifecycle_plugin"`
+	UsagePlugin                          bool `json:"usage_plugin"`
+	ManagementAPI                        bool `json:"management_api"`
+	Scheduler                            bool `json:"scheduler"`
+	SchedulerAcrossPriorities            bool `json:"scheduler_across_priorities"`
+	QuotaProvider                        bool `json:"quota_provider"`
 }
 
 type SchedulerPickRequest struct {
@@ -145,18 +158,24 @@ type RequestInterceptRequest struct {
 	Metadata       map[string]any `json:"Metadata"`
 }
 
+// TerminateScopeCredential refuses only the selected credential; hosts without the field end the request.
+const TerminateScopeCredential = "credential"
+
 type RequestInterceptResponse struct {
 	Terminate       bool        `json:"Terminate,omitempty"`
+	TerminateScope  string      `json:"TerminateScope,omitempty"`
 	StatusCode      int         `json:"StatusCode,omitempty"`
 	ResponseHeaders http.Header `json:"ResponseHeaders,omitempty"`
 	ResponseBody    []byte      `json:"ResponseBody,omitempty"`
 }
 
 type ResponseInterceptRequest struct {
-	Model          string      `json:"Model"`
-	RequestedModel string      `json:"RequestedModel"`
-	RequestHeaders http.Header `json:"RequestHeaders"`
-	Body           []byte      `json:"Body"`
+	Kind           string         `json:"Kind"`
+	Model          string         `json:"Model"`
+	RequestedModel string         `json:"RequestedModel"`
+	RequestHeaders http.Header    `json:"RequestHeaders"`
+	Body           []byte         `json:"Body"`
+	Metadata       map[string]any `json:"Metadata"`
 }
 
 // ResponseInterceptResponse leaves the response unchanged when Body is empty.

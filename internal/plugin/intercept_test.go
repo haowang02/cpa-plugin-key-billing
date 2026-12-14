@@ -3,7 +3,9 @@ package plugin
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -235,8 +237,8 @@ func TestForbiddenModelLeavesTheSubscriptionUntouched(t *testing.T) {
 				t.Fatalf("BindKey error = %v", errBind)
 			}
 
-			if response := interceptModel(t, app, "openai", flowModel); !response.Terminate {
-				t.Fatal("a model the key may not call was admitted")
+			if response := interceptModel(t, app, "openai", flowModel); !response.Terminate || response.TerminateScope != "" {
+				t.Fatalf("response = %+v, want the whole request refused", response)
 			}
 			key, _ := app.store.KeyViewForScope(flowScope())
 			if !key.Windows[0].EndAt.IsZero() || key.Windows[0].Dimensions[0].Used != "0" {
@@ -275,17 +277,19 @@ func TestAfterAuthEnforcesCredentialRoutesAndRecordsResults(t *testing.T) {
 		{"id":"file-A","provider":"codex","path":"/auth/file-a.json"},{"id":"memory-A","provider":"codex","runtime_only":true}]`
 	for _, tc := range []struct {
 		name, id, want string
+		terminateScope string
 		rule           billing.RouteRule
 		hostFails      bool
 		debugOff       bool
 	}{
 		{name: "exact allow", rule: billing.RouteRule{CredentialIDs: []string{ref("A")}}, id: "A", want: "allow"},
-		{name: "issue 28 blacklist", rule: billing.RouteRule{CredentialIDs: []string{ref("A")}, DeniedCredentialIDs: []string{ref("B"), ref("C")}}, id: "B", want: "deny", debugOff: true},
-		{name: "outside whitelist", rule: billing.RouteRule{CredentialIDs: []string{ref("A")}}, id: "B", want: "deny"},
+		{name: "issue 28 blacklist", rule: billing.RouteRule{CredentialIDs: []string{ref("A")}, DeniedCredentialIDs: []string{ref("B"), ref("C")}}, id: "B", want: "deny", terminateScope: "credential", debugOff: true},
+		{name: "outside whitelist", rule: billing.RouteRule{CredentialIDs: []string{ref("A")}}, id: "B", want: "deny", terminateScope: "credential"},
 		{name: "auth file category", rule: billing.RouteRule{CredentialProviders: []billing.CredentialProviderSelector{files}}, id: "file-A", want: "allow"},
-		{name: "category deny overrides exact allow", rule: billing.RouteRule{CredentialIDs: []string{ref("file-A"), ref("memory-A")}, DeniedCredentialProviders: []billing.CredentialProviderSelector{files}}, id: "file-A", want: "deny"},
+		{name: "category deny overrides exact allow", rule: billing.RouteRule{CredentialIDs: []string{ref("file-A"), ref("memory-A")}, DeniedCredentialProviders: []billing.CredentialProviderSelector{files}}, id: "file-A", want: "deny", terminateScope: "credential"},
 		{name: "runtime-only credential is a provider connection", rule: billing.RouteRule{CredentialProviders: []billing.CredentialProviderSelector{config}}, id: "memory-A", want: "allow"},
-		{name: "host identity outranks synced names", rule: billing.RouteRule{CredentialProviders: []billing.CredentialProviderSelector{config}}, id: "config-A", want: "deny"},
+		{name: "host identity outranks synced names", rule: billing.RouteRule{CredentialProviders: []billing.CredentialProviderSelector{config}}, id: "config-A", want: "deny", terminateScope: "credential"},
+		{name: "no selected identity", rule: billing.RouteRule{CredentialIDs: []string{ref("A")}}, id: "", want: "deny"},
 		{name: "credential the host no longer reports", rule: billing.RouteRule{DeniedCredentialProviders: []billing.CredentialProviderSelector{{Source: billing.CredentialSourceAIProviders, Provider: "claude"}}}, id: "gone", want: "deny"},
 		{name: "host failure", rule: billing.RouteRule{CredentialIDs: []string{ref("A")}}, id: "A", hostFails: true, want: "unverified"},
 	} {
@@ -347,6 +351,9 @@ func TestAfterAuthEnforcesCredentialRoutesAndRecordsResults(t *testing.T) {
 			if response.Terminate != rejected || rejected && response.StatusCode != 503 {
 				t.Fatalf("response=%+v want=%s", response, tc.want)
 			}
+			if response.TerminateScope != tc.terminateScope || strings.Contains(string(raw), `"TerminateScope"`) != (tc.terminateScope != "") {
+				t.Fatalf("response=%s want terminate scope %q", raw, tc.terminateScope)
+			}
 			if !rejected && calls != admissionCalls {
 				t.Fatalf("an allowed selection read the host %d more times", calls-admissionCalls)
 			}
@@ -400,6 +407,88 @@ func TestAfterAuthEnforcesCredentialRoutesAndRecordsResults(t *testing.T) {
 				t.Fatal("routing bookkeeping fabricated provider usage")
 			}
 		})
+	}
+}
+
+// Hosts that honor TerminateScope select again within the same request.
+func TestAfterAuthAllowsAnotherCredentialAfterADeniedOne(t *testing.T) {
+	ref := billing.CredentialFingerprint
+	app, scope := configuredRoutingApp(t, billing.RouteRule{DeniedCredentialIDs: []string{ref("denied")}})
+	app.SetHostCaller(hostDirectoryCaller(
+		`[{"id":"denied","provider":"codex","models":["gpt-5.6"]},{"id":"allowed","provider":"codex","models":["gpt-5.6"]}]`,
+		`[{"id":"denied","provider":"codex","path":"/auth/denied.json","email":"denied@example.com"},
+			{"id":"allowed","provider":"codex","path":"/auth/allowed.json","email":"allowed@example.com"}]`))
+	if err := app.store.SetConcurrencyLimit(scope, 1); err != nil {
+		t.Fatal(err)
+	}
+	req := RequestInterceptRequest{RequestID: "reselected-request", SourceFormat: "openai", Model: "gpt-5.6", RequestedModel: "gpt-5.6", Metadata: map[string]any{MetadataCallerScope: scope}}
+	intercept := func(method string) RequestInterceptResponse {
+		t.Helper()
+		raw, err := app.HandleMethod(method, mustMarshal(t, req))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var response RequestInterceptResponse
+		decodeResult(t, raw, &response)
+		return response
+	}
+	checkSlots := func(stage string, want int, wantCredentials map[string]int) {
+		t.Helper()
+		current, credentials := app.store.KeyViews()[0].CurrentConcurrency, app.store.CredentialConcurrency(scope)
+		if current != want || !maps.Equal(credentials, wantCredentials) {
+			t.Fatalf("%s: slots = %d %v, want %d %v", stage, current, credentials, want, wantCredentials)
+		}
+	}
+
+	if response := intercept(MethodRequestInterceptBefore); response.Terminate {
+		t.Fatalf("admission refused: %+v", response)
+	}
+	req.Metadata[MetadataSelectedAuth] = "denied"
+	if response := intercept(MethodRequestInterceptAfter); !response.Terminate || response.TerminateScope != TerminateScopeCredential {
+		t.Fatalf("denied credential response = %+v", response)
+	}
+	checkSlots("after the denied credential", 1, nil)
+	req.Metadata[MetadataSelectedAuth] = "allowed"
+	if response := intercept(MethodRequestInterceptAfter); response.Terminate || response.TerminateScope != "" {
+		t.Fatalf("allowed credential response = %+v", response)
+	}
+	checkSlots("after the allowed credential", 1, map[string]int{ref("allowed"): 1})
+	if _, err := app.HandleMethod(MethodRequestComplete, mustMarshal(t, RequestCompletion{RequestID: req.RequestID, Outcome: "succeeded", StatusCode: 200})); err != nil {
+		t.Fatal(err)
+	}
+	checkSlots("after completion", 0, nil)
+
+	page, err := app.store.PluginLogsPage(billing.PluginLogQuery{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := slices.DeleteFunc(page.Entries, func(entry billing.PluginLog) bool { return !strings.HasPrefix(entry.Message, "route ") })
+	if len(routes) != 1 || routes[0].Level != billing.PluginLogDebug {
+		t.Fatalf("route logs = %+v, want one debug entry", routes)
+	}
+	var row map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(routes[0].Message, "route ")), &row); err != nil {
+		t.Fatal(err)
+	}
+	if row["credential_result"] != "allow" || row["selected_credential"] != "codex · allowed@example.com" || row["credential_error"] != nil ||
+		row["outcome"] != "succeeded" || row["status"] != float64(200) {
+		t.Fatalf("row = %+v, want only the allowed selection", row)
+	}
+}
+
+func TestAfterAuthIgnoresHelperRequests(t *testing.T) {
+	app, scope := configuredRoutingApp(t, billing.RouteRule{DeniedCredentialIDs: []string{billing.CredentialFingerprint("a")}})
+	raw, err := app.HandleMethod(MethodRequestInterceptAfter, mustMarshal(t, RequestInterceptRequest{
+		RequestID: "helper-request", SourceFormat: "openai", Model: "gpt-5.6", RequestedModel: "gpt-5.6",
+		Metadata: map[string]any{MetadataCallerScope: scope, MetadataSource: SourcePluginHostModelCallback, MetadataSelectedAuth: "a"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response RequestInterceptResponse
+	decodeResult(t, raw, &response)
+	if response.Terminate || response.TerminateScope != "" {
+		t.Fatalf("helper response = %+v, want it unchanged", response)
 	}
 }
 

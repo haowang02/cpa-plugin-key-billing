@@ -9,6 +9,52 @@ import (
 	"cpa-key-billing/internal/billing"
 )
 
+func TestRegisterNegotiatesTheSchemaPerRequest(t *testing.T) {
+	const omitRequestBodies = `"response_interceptor_omit_request_bodies"`
+	app := newTestApp(t)
+	t.Cleanup(app.Shutdown)
+	configs := map[bool][]byte{true: testConfigYAML(t, true), false: testConfigYAML(t, false)}
+	// One app serves every case in turn, so a schema kept from an earlier request would show.
+	for _, test := range []struct {
+		name, method string
+		host         any
+		enabled      bool
+		schema       uint32
+		omit         bool
+	}{
+		{"register at 13", MethodPluginRegister, 13, true, 13, true},
+		{"register without the field", MethodPluginRegister, nil, true, 7, false},
+		{"register at 7", MethodPluginRegister, 7, true, 7, false},
+		{"reconfigure above 13", MethodPluginReconfigure, 14, true, 13, true},
+		{"reconfigure at 12", MethodPluginReconfigure, 12, true, 7, false},
+		{"reconfigure at 13 while disabled", MethodPluginReconfigure, 13, false, 13, false},
+		{"reconfigure at 13", MethodPluginReconfigure, 13, true, 13, true},
+		{"reconfigure without the field", MethodPluginReconfigure, nil, true, 7, false},
+		{"reconfigure without the field while disabled", MethodPluginReconfigure, nil, false, 7, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := map[string]any{"config_yaml": configs[test.enabled]}
+			if test.host != nil {
+				request["schema_version"] = test.host
+			}
+			raw, err := app.HandleMethod(test.method, mustMarshal(t, request))
+			if err != nil {
+				t.Fatalf("%s error = %v", test.method, err)
+			}
+			var registration Registration
+			decodeResult(t, raw, &registration)
+			caps := registration.Capabilities
+			if registration.SchemaVersion != test.schema || caps.ResponseInterceptorOmitRequestBodies != test.omit ||
+				strings.Contains(string(raw), omitRequestBodies) != test.omit {
+				t.Fatalf("schema = %d, want %d; capabilities = %+v, want omit = %v", registration.SchemaVersion, test.schema, caps, test.omit)
+			}
+			if caps.ResponseInterceptor != test.enabled || !caps.RequestInterceptorOmitBodyBefore || !caps.RequestInterceptorOmitBodyAfter {
+				t.Fatalf("capabilities = %+v", caps)
+			}
+		})
+	}
+}
+
 func TestRegisterDeclaresExpectedCapabilities(t *testing.T) {
 	app := newConfiguredApp(t)
 	raw, errHandle := app.HandleMethod(MethodPluginReconfigure, mustMarshal(t, LifecycleRequest{
@@ -19,10 +65,6 @@ func TestRegisterDeclaresExpectedCapabilities(t *testing.T) {
 	}
 	var registration Registration
 	decodeResult(t, raw, &registration)
-	// The host refuses to load a plugin declaring more than it implements.
-	if registration.SchemaVersion != SchemaVersion {
-		t.Fatalf("SchemaVersion = %d, want %d", registration.SchemaVersion, SchemaVersion)
-	}
 	caps := registration.Capabilities
 	if !caps.RequestInterceptor || !caps.ResponseInterceptor || !caps.RequestLifecyclePlugin || !caps.UsagePlugin || !caps.ManagementAPI || !caps.Scheduler || !caps.SchedulerAcrossPriorities || !caps.QuotaProvider {
 		t.Fatalf("capabilities = %+v, want every hook billing depends on", caps)

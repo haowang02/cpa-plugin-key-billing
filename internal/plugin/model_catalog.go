@@ -18,19 +18,31 @@ const (
 	claudeCloakedModelPrefix = "claude-fable-5-dd-"
 )
 
-// Every non-streaming response passes through this hook; only a model catalog names no model.
+// The host writes Kind first, so these prefixes settle a response without scanning its body.
+var (
+	executionPrefix   = []byte(`{"Kind":"` + ResponseKindExecution + `",`)
+	countTokensPrefix = []byte(`{"Kind":"` + ResponseKindCountTokens + `",`)
+)
+
+// Every non-streaming response passes through this hook.
 func (a *App) interceptResponse(raw []byte) ([]byte, error) {
-	if !a.store.Enabled() {
+	if !a.store.Enabled() || bytes.HasPrefix(raw, executionPrefix) || bytes.HasPrefix(raw, countTokensPrefix) {
 		return OKEnvelope(ResponseInterceptResponse{})
 	}
 	var head struct {
+		Kind           string `json:"Kind"`
 		Model          string `json:"Model"`
 		RequestedModel string `json:"RequestedModel"`
 	}
 	if errUnmarshal := json.Unmarshal(raw, &head); errUnmarshal != nil {
 		return nil, fmt.Errorf("Parse response interception parameters: %w", errUnmarshal)
 	}
-	if head.Model != "" || head.RequestedModel != "" {
+	isCatalog := head.Kind == ResponseKindModelList
+	if head.Kind == "" {
+		// Older hosts send no Kind; only their catalogs name no model.
+		isCatalog = head.Model == "" && head.RequestedModel == ""
+	}
+	if !isCatalog {
 		return OKEnvelope(ResponseInterceptResponse{})
 	}
 	var req ResponseInterceptRequest
@@ -44,7 +56,7 @@ func (a *App) filterModelCatalog(req ResponseInterceptRequest) []byte {
 	if requestsFullCatalog(req.RequestHeaders) {
 		return nil
 	}
-	scope := a.store.LiveScope(requestKeyScopes(req.RequestHeaders))
+	scope := a.store.LiveScope(catalogScopes(req))
 	if scope == "" {
 		return nil
 	}
@@ -88,8 +100,16 @@ func requestsFullCatalog(headers http.Header) bool {
 	return err == nil && strings.HasSuffix(referer.Path, "/management.html")
 }
 
-// CLIProxyAPI authenticates a request with the first of these headers that
-// holds a configured key. Keys passed in the query string never reach the hook.
+// A reported caller scope is final: another key in the headers did not authenticate the request.
+func catalogScopes(req ResponseInterceptRequest) []string {
+	if _, reported := req.Metadata[MetadataCallerScope]; reported {
+		return []string{metadataString(req.Metadata, MetadataCallerScope)}
+	}
+	return requestKeyScopes(req.RequestHeaders)
+}
+
+// Older hosts report no caller scope. They authenticate a request with the first
+// of these headers that holds a configured key; keys in the query string stay unknown.
 func requestKeyScopes(headers http.Header) []string {
 	bearer := headers.Get("Authorization")
 	if scheme, token, ok := strings.Cut(bearer, " "); ok && strings.EqualFold(scheme, "Bearer") {

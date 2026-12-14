@@ -115,7 +115,11 @@ func (a *App) checkSelectedCredential(req RequestInterceptRequest, routing billi
 		return "unverified", detail, routingErrorResponse(req.SourceFormat, "routing_credential_unverified", detail)
 	case !allows(directory):
 		detail := "The selected upstream credential is not permitted by this API key's routing rules"
-		return "deny", detail, routingErrorResponse(req.SourceFormat, "routing_credential_mismatch", detail)
+		response := routingErrorResponse(req.SourceFormat, "routing_credential_mismatch", detail)
+		if _, known := directory.Credentials[id]; known {
+			response.TerminateScope = TerminateScopeCredential
+		}
+		return "deny", detail, response
 	}
 	return "allow", "", RequestInterceptResponse{}
 }
