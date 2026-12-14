@@ -58,7 +58,7 @@ type ReferencePriceRepository interface {
 	LoadReferencePriceMetadata(context.Context) (ReferencePriceMetadata, error)
 	SaveReferencePrices(context.Context, ReferencePriceMetadata, []ReferencePrice) error
 	ReferencePriceCandidates(context.Context, []string) ([]ReferencePrice, error)
-	SearchReferencePrices(context.Context, string, int) ([]ReferencePrice, error)
+	SearchReferencePrices(context.Context, string, int, bool) ([]ReferencePrice, error)
 	Close() error
 }
 
@@ -389,18 +389,46 @@ func (s *Store) RefreshReferencePrices() (ReferencePriceRefreshResult, error) {
 }
 
 func (s *Store) SearchReferencePrices(query string, limit int) ([]ReferencePrice, error) {
-	references := s.referencePrices.Load()
+	var references *referencePriceManager
+	var allowAudio bool
+	s.read(func(*State) {
+		references = s.referencePrices.Load()
+		allowAudio = s.cfg.AllowAudioReferencePrices()
+	})
 	if references == nil {
 		return []ReferencePrice{}, nil
 	}
+	limit = min(max(limit, 1), 50)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	results, err := references.search(ctx, query, limit, allowAudio)
+	if err != nil {
+		return nil, err
+	}
+	var switched bool
+	var currentAllowAudio bool
+	s.read(func(*State) {
+		switched = s.referencePrices.Load() != references
+		currentAllowAudio = s.cfg.AllowAudioReferencePrices()
+	})
+	if switched {
+		return nil, fmt.Errorf("The reference price database changed")
+	}
+	if allowAudio && !currentAllowAudio {
+		results = slices.DeleteFunc(results, func(price ReferencePrice) bool {
+			return !referencePriceRatesAllowed(price.PriceRates, false)
+		})
+	}
+	return results, nil
+}
+
+func (references *referencePriceManager) search(ctx context.Context, query string, limit int, allowAudio bool) ([]ReferencePrice, error) {
 	references.storageMu.RLock()
 	defer references.storageMu.RUnlock()
 	if references.closed {
 		return nil, fmt.Errorf("The reference price database changed")
 	}
-	return references.repository.SearchReferencePrices(ctx, query, min(max(limit, 1), 50))
+	return references.repository.SearchReferencePrices(ctx, query, limit, allowAudio)
 }
 
 // lookupModels returns each model's reference entries without changing the request cache;
@@ -462,12 +490,23 @@ func ReferenceModelKey(modelID string) string {
 	return key
 }
 
-func MatchReferencePrice(modelID string, candidates []ReferencePrice) (ReferencePrice, bool) {
-	return matchReferenceEntries(referenceEntries(candidates, referencePriceKeys(modelID, modelID)))
+func referencePriceRatesAllowed(rates *PriceRates, allowAudio bool) bool {
+	if rates == nil {
+		return false
+	}
+	return allowAudio || (rates.AudioInputPer1M == nil && rates.AudioCacheReadPer1M == nil && rates.AudioOutputPer1M == nil)
 }
 
-// matchReferenceEntries prefers the canonical source; otherwise all providers must agree, and an absent or
-// conflicting rate leaves the model unpriced.
+func MatchReferencePrice(modelID string, candidates []ReferencePrice) (ReferencePrice, bool) {
+	price, found := matchReferenceEntries(referenceEntries(candidates, referencePriceKeys(modelID, modelID)))
+	if !found || !referencePriceRatesAllowed(price.PriceRates, false) {
+		return ReferencePrice{}, false
+	}
+	return price, true
+}
+
+// matchReferenceEntries prefers the canonical source; otherwise all providers must agree, and an absent
+// or conflicting rate leaves the model unpriced.
 func matchReferenceEntries(entries []ReferencePrice) (ReferencePrice, bool) {
 	canonical := slices.ContainsFunc(entries, func(price ReferencePrice) bool { return price.IsCanonical })
 	var matched ReferencePrice

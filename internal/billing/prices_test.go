@@ -72,6 +72,45 @@ func TestCustomPriceOverridesBuiltinPrice(t *testing.T) {
 	}
 }
 
+func TestCustomAudioPriceUnaffectedByReferenceSwitch(t *testing.T) {
+	store := NewStore(nil, nil)
+	if store.Config().AllowAudioReferencePrices() {
+		t.Fatalf("expected audio reference prices disabled by default: %+v", store.Config())
+	}
+	for _, cp := range []CustomPrice{
+		{ModelID: "house/audio-model", PriceRates: PriceRates{
+			InputPer1M: 1, OutputPer1M: 2, CacheReadPer1M: float64Ptr(0.25),
+			AudioInputPer1M: float64Ptr(3), AudioCacheReadPer1M: float64Ptr(0.5), AudioOutputPer1M: float64Ptr(10),
+		}},
+		{ModelID: "house/audio-zero", PriceRates: PriceRates{
+			InputPer1M: 1, OutputPer1M: 2, CacheReadPer1M: float64Ptr(0.25), AudioInputPer1M: float64Ptr(0),
+		}},
+	} {
+		if _, err := store.UpsertPrice(cp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, model, err := store.ResolveModelPrice("house/audio-model", "", false)
+	if err != nil || model != "house/audio-model" || p.Source != PriceSourceCustom ||
+		p.AudioInputPer1M == nil || *p.AudioInputPer1M != 3 ||
+		p.AudioCacheReadPer1M == nil || *p.AudioCacheReadPer1M != 0.5 ||
+		p.AudioOutputPer1M == nil || *p.AudioOutputPer1M != 10 {
+		t.Fatalf("custom audio price = %+v, model=%q, err=%v", p, model, err)
+	}
+	zp, _, err := store.ResolveModelPrice("house/audio-zero", "", false)
+	if err != nil || zp.Source != PriceSourceCustom || zp.CacheReadPer1M != 0.25 ||
+		zp.AudioInputPer1M == nil || *zp.AudioInputPer1M != 0 ||
+		zp.AudioCacheReadPer1M != nil || zp.AudioOutputPer1M != nil {
+		t.Fatalf("custom zero audio price = %+v, err=%v", zp, err)
+	}
+	rows, err := store.ModelPriceRows([]string{"house/audio-model", "house/audio-zero"}, false)
+	if err != nil || len(rows) != 2 ||
+		rows[0].Source != PriceSourceCustom || rows[0].AudioInputPer1M == nil || *rows[0].AudioInputPer1M != 3 ||
+		rows[1].Source != PriceSourceCustom || rows[1].AudioInputPer1M == nil || *rows[1].AudioInputPer1M != 0 {
+		t.Fatalf("custom audio rows = %+v, err=%v", rows, err)
+	}
+}
+
 func TestResolveBillingModel(t *testing.T) {
 	state := NewState()
 	state.Prices = map[string]CustomPrice{

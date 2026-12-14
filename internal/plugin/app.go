@@ -100,6 +100,9 @@ func (a *App) Shutdown() {
 	a.store.Close()
 }
 
+// Hosts below schema 13 do not guarantee audio token detail fields on usage.handle.
+const audioReferencePricesSchemaVersion uint32 = 13
+
 func (a *App) register(raw []byte) (Registration, error) {
 	var req LifecycleRequest
 	if len(raw) > 0 {
@@ -111,16 +114,17 @@ func (a *App) register(raw []byte) (Registration, error) {
 	if errDecode != nil {
 		return Registration{}, errDecode
 	}
+	schemaVersion := MinSchemaVersion
+	if req.SchemaVersion >= ResponseOmitRequestBodiesSchemaVersion {
+		schemaVersion = min(req.SchemaVersion, SchemaVersion)
+	}
+	cfg.HostSupportsAudioTokens = schemaVersion >= audioReferencePricesSchemaVersion
 	if errConfigure := a.store.Configure(cfg); errConfigure != nil {
 		return Registration{}, errConfigure
 	}
 	a.scheduler.configure(cfg.Routing, cfg.Enabled)
 	// Refresh records its result; a download failure does not disable custom prices.
 	_, _ = a.store.EnsureReferencePrices()
-	schemaVersion := MinSchemaVersion
-	if req.SchemaVersion >= ResponseOmitRequestBodiesSchemaVersion {
-		schemaVersion = min(req.SchemaVersion, SchemaVersion)
-	}
 	a.schedulerReject.Store(schemaVersion >= SchedulerRejectSchemaVersion)
 	return registration(schemaVersion, cfg.Enabled), nil
 }
@@ -159,6 +163,12 @@ func registration(schemaVersion uint32, enabled bool) Registration {
 					Default:     defaults.AllowUnpricedModels,
 					Type:        "boolean",
 					Description: "Admit requests for models without a price and record their usage at zero cost",
+				},
+				{
+					Name:        "audio_reference_prices",
+					Default:     defaults.AudioReferencePrices,
+					Type:        "boolean",
+					Description: "Use models.dev reference prices with separate audio token rates when the host supports schema 13 or newer",
 				},
 				{
 					Name:        "cny_per_usd",

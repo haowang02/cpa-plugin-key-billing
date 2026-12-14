@@ -80,13 +80,22 @@ func (s *Store) ModelPriceRows(models []string, includeCustom bool) ([]PriceRow,
 	if err != nil {
 		return nil, err
 	}
+	var switched bool
+	var allowAudio bool
+	s.read(func(*State) {
+		switched = s.referencePrices.Load() != references
+		allowAudio = s.cfg.AllowAudioReferencePrices()
+	})
+	if switched {
+		return nil, fmt.Errorf("The reference price database changed; please retry")
+	}
 	for i := range rows {
 		modelEntries := entries[rows[i].ModelID]
 		rows[i].Lab = referenceLab(modelEntries)
 		if rows[i].Source != PriceSourceNone {
 			continue
 		}
-		if price, found := matchReferenceEntries(modelEntries); found {
+		if price, found := matchReferenceEntries(modelEntries); found && referencePriceRatesAllowed(price.PriceRates, allowAudio) {
 			rows[i].Currency, rows[i].PriceRates = USD, *price.PriceRates
 			rows[i].Source = PriceSourceReference
 		}
@@ -155,6 +164,7 @@ func (s *Store) ResolveModelPrice(upstream, requested string, refresh bool) (Pri
 	var model string
 	var price Price
 	var references *referencePriceManager
+	var allowAudio bool
 	s.read(func(state *State) {
 		model = state.ResolveBillingModel(upstream, requested)
 		price = state.ResolveCustomPrice(model)
@@ -162,6 +172,7 @@ func (s *Store) ResolveModelPrice(upstream, requested string, refresh bool) (Pri
 			price = ResolveBuiltinPrice(model)
 		}
 		references = s.referencePrices.Load()
+		allowAudio = s.cfg.AllowAudioReferencePrices()
 	})
 	if price.Source != PriceSourceNone {
 		return price, model, nil
@@ -169,20 +180,22 @@ func (s *Store) ResolveModelPrice(upstream, requested string, refresh bool) (Pri
 	ctx, cancel := context.WithTimeout(context.Background(), referencePriceOperationTimeout)
 	defer cancel()
 	match, err := references.lookup(ctx, upstream, requested)
-	if err == nil && refresh && referencePricesNeedRefresh(match.metadata, match.found, s.Now()) {
-		_, refreshErr := references.refresh(ctx, s.Now, false, match.refreshSequence, match.found)
+	matched := match.found && referencePriceRatesAllowed(match.price.PriceRates, allowAudio)
+	if err == nil && refresh && referencePricesNeedRefresh(match.metadata, matched, s.Now()) {
+		_, refreshErr := references.refresh(ctx, s.Now, false, match.refreshSequence, matched)
 		if refreshErr == nil {
 			match, err = references.lookup(ctx, upstream, requested)
 		}
 		var storageErr *referencePriceStorageError
-		if !match.found && errors.As(refreshErr, &storageErr) {
+		if !matched && errors.As(refreshErr, &storageErr) {
 			err = refreshErr
 		}
 	}
-	// Recheck custom prices after reference I/O, including failed operations.
+	// Recheck custom prices and policy after reference I/O, including failed operations.
 	var switched bool
 	s.read(func(state *State) {
 		switched = s.referencePrices.Load() != references
+		allowAudio = s.cfg.AllowAudioReferencePrices()
 		model = state.ResolveBillingModel(upstream, requested)
 		price = state.ResolveCustomPrice(model)
 	})
@@ -198,7 +211,7 @@ func (s *Store) ResolveModelPrice(upstream, requested string, refresh bool) (Pri
 	if err != nil {
 		return price, model, err
 	}
-	if match.found {
+	if match.found && referencePriceRatesAllowed(match.price.PriceRates, allowAudio) {
 		price = match.price.resolve(PriceSourceReference, USD)
 	}
 	return price, model, nil

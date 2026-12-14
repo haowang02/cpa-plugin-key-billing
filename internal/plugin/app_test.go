@@ -1,8 +1,13 @@
 package plugin
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -88,6 +93,7 @@ func TestRegisterDeclaresExpectedCapabilities(t *testing.T) {
 	}
 	if fields["state_file"].Type != "string" || fields["debug"].Type != "boolean" ||
 		fields["codex_fast_mode_billing"].Type != "boolean" || fields["allow_unpriced_models"].Type != "boolean" ||
+		fields["audio_reference_prices"].Type != "boolean" || fields["audio_reference_prices"].Default != false ||
 		fields["mask_api_key_view_emails"].Type != "boolean" || fields["allow_api_key_quota_reset"].Type != "boolean" ||
 		fields["cny_per_usd"].Type != "number" || fields["cny_per_usd"].Default != float64(7) ||
 		fields["request_event_retention_days"].Type != "integer" || fields["request_event_retention_days"].Default != float64(365) ||
@@ -247,5 +253,210 @@ func TestHandleMethodRecoversFromPanic(t *testing.T) {
 	}))
 	if errHandle == nil {
 		t.Fatal("a panicking handler returned no error")
+	}
+}
+
+func TestAudioReferencePricesLifecycleAndCompatibility(t *testing.T) {
+	catalog := []byte(`{
+		"models": {
+			"openai/gpt-audio": {}, "openai/gpt-same-audio": {}, "openai/gpt-audio-zero": {},
+			"openai/gpt-audio-tiered": {}, "openai/gpt-audio-unsupported-tier": {}
+		},
+		"providers": {
+			"openai": {
+				"id": "openai", "name": "OpenAI",
+				"models": {
+					"gpt-audio": {"id": "gpt-audio", "cost": {"input": 2.5, "output": 10, "cache_read": 1.25, "input_audio": 40, "output_audio": 80}},
+					"gpt-same-audio": {"id": "gpt-same-audio", "cost": {"input": 1, "output": 2, "input_audio": 1, "output_audio": 2}},
+					"gpt-audio-zero": {"id": "gpt-audio-zero", "cost": {"input": 1, "output": 2, "input_audio": 0}},
+					"gpt-audio-tiered": {"id": "gpt-audio-tiered", "cost": {
+						"input": 1, "output": 2, "cache_read": 0.25, "input_audio": 3,
+						"tiers": [{"input": 2, "output": 4, "cache_read": 0.5, "input_audio": 3, "tier": {"type": "context", "size": 200000}}]
+					}},
+					"gpt-audio-unsupported-tier": {"id": "gpt-audio-unsupported-tier", "cost": {
+						"input": 1, "output": 2, "input_audio": 3,
+						"tiers": [{"input": 2, "output": 4, "input_audio": 6, "tier": {"type": "context", "size": 200000}}]
+					}}
+				}
+			},
+			"reseller": {
+				"id": "reseller",
+				"models": {
+					"gpt-audio": {"id": "gpt-audio", "cost": {"input": 2.5, "output": 10}},
+					"gpt-audio-unsupported-tier": {"id": "gpt-audio-unsupported-tier", "cost": {"input": 1, "output": 2}}
+				}
+			}
+		}
+	}`)
+	newAudioApp := func() *App {
+		app := newApp(billing.NewStore(openRepository, func(context.Context) ([]byte, error) { return catalog, nil }))
+		t.Cleanup(app.Shutdown)
+		return app
+	}
+	rateEq := func(p *float64, want float64) bool { return p != nil && *p == want }
+
+	configure := func(t *testing.T, app *App, method, stateFile string, audioRef bool, hostSchema uint32) {
+		t.Helper()
+		req := map[string]any{
+			"config_yaml": []byte("enabled: true\nstate_file: " + strconv.Quote(stateFile) +
+				"\naudio_reference_prices: " + strconv.FormatBool(audioRef) + "\n"),
+		}
+		if hostSchema > 0 {
+			req["schema_version"] = hostSchema
+		}
+		raw, err := app.HandleMethod(method, mustMarshal(t, req))
+		if err != nil {
+			t.Fatalf("%s error = %v", method, err)
+		}
+		var reg Registration
+		decodeResult(t, raw, &reg)
+		wantHostAudio := hostSchema >= 13
+		wantSchema := MinSchemaVersion
+		if wantHostAudio {
+			wantSchema = SchemaVersion
+		}
+		if reg.SchemaVersion != wantSchema || app.schedulerReject.Load() != wantHostAudio {
+			t.Fatalf("schema=%d (want %d), schedulerReject=%t (want %t)", reg.SchemaVersion, wantSchema, app.schedulerReject.Load(), wantHostAudio)
+		}
+		cfg := app.store.Config()
+		if cfg.AudioReferencePrices != audioRef || cfg.HostSupportsAudioTokens != wantHostAudio ||
+			cfg.AllowAudioReferencePrices() != (audioRef && wantHostAudio) {
+			t.Fatalf("config=%+v, want switch=%t host=%t", cfg, audioRef, wantHostAudio)
+		}
+	}
+
+	intercept := func(t *testing.T, app *App, model string) RequestInterceptResponse {
+		t.Helper()
+		raw, err := app.HandleMethod(MethodRequestInterceptBefore, mustMarshal(t, RequestInterceptRequest{
+			SourceFormat: "openai", Model: model, RequestedModel: model,
+		}))
+		if err != nil {
+			t.Fatalf("intercept %s: %v", model, err)
+		}
+		var resp RequestInterceptResponse
+		decodeResult(t, raw, &resp)
+		return resp
+	}
+
+	assertVisibility := func(t *testing.T, app *App, wantAudio bool) {
+		t.Helper()
+		wantAudioSrc := billing.PriceSourceNone
+		if wantAudio {
+			wantAudioSrc = billing.PriceSourceReference
+		}
+		// Exercise ResolveModelPrice twice so LRU cache hits cannot bypass toggles.
+		for range 2 {
+			for _, tc := range []struct {
+				model string
+				want  billing.PriceSource
+			}{
+				{"gpt-audio", wantAudioSrc},
+				{"gpt-audio-zero", wantAudioSrc},
+				{"gpt-audio-tiered", wantAudioSrc},
+				{"gpt-same-audio", billing.PriceSourceReference},
+				{"gpt-audio-unsupported-tier", billing.PriceSourceNone},
+			} {
+				p, _, err := app.store.ResolveModelPrice(tc.model, tc.model, false)
+				if err != nil || p.Source != tc.want {
+					t.Fatalf("%s price = %+v, err=%v, want source=%s", tc.model, p, err, tc.want)
+				}
+				if tc.model == "gpt-audio" && wantAudio &&
+					(p.CacheReadPer1M != 1.25 || !rateEq(p.AudioInputPer1M, 40) || p.AudioCacheReadPer1M != nil || !rateEq(p.AudioOutputPer1M, 80)) {
+					t.Fatalf("gpt-audio rates = %+v", p)
+				}
+				if tc.model == "gpt-same-audio" && (p.AudioInputPer1M != nil || p.AudioOutputPer1M != nil) {
+					t.Fatalf("gpt-same-audio audio rates = %+v", p)
+				}
+			}
+		}
+
+		if resp := intercept(t, app, "gpt-audio"); resp.Terminate == wantAudio {
+			t.Fatalf("intercept gpt-audio terminate=%t, want %t", resp.Terminate, !wantAudio)
+		}
+		if resp := intercept(t, app, "gpt-same-audio"); resp.Terminate {
+			t.Fatalf("standard audio-equal model rejected: %+v", resp)
+		}
+
+		var rows []billing.PriceRow
+		callOK(t, app, http.MethodGet, routePrices,
+			url.Values{"model": {"gpt-audio", "gpt-same-audio", "gpt-audio-unsupported-tier"}, "include_custom": {"false"}}, nil, http.StatusOK, &rows)
+		if len(rows) != 3 || rows[0].Source != wantAudioSrc ||
+			rows[1].Source != billing.PriceSourceReference || rows[2].Source != billing.PriceSourceNone {
+			t.Fatalf("GET /prices = %+v, wantAudio=%t", rows, wantAudio)
+		}
+
+		var search struct {
+			Prices []billing.ReferencePrice `json:"prices"`
+		}
+		callOK(t, app, http.MethodGet, routePrices+"/reference",
+			url.Values{"q": {"openai/gpt-audio"}, "limit": {"20"}}, nil, http.StatusOK, &search)
+		hasModel := func(prices []billing.ReferencePrice, model string) bool {
+			return slices.ContainsFunc(prices, func(p billing.ReferencePrice) bool {
+				return p.ProviderID == "openai" && p.ModelID == model
+			})
+		}
+		if hasModel(search.Prices, "gpt-audio") != wantAudio || hasModel(search.Prices, "gpt-audio-unsupported-tier") {
+			t.Fatalf("GET /prices/reference openai/gpt-audio = %+v, wantAudio=%t", search.Prices, wantAudio)
+		}
+		if !wantAudio && slices.ContainsFunc(search.Prices, func(p billing.ReferencePrice) bool {
+			return p.PriceRates != nil && (p.AudioInputPer1M != nil || p.AudioCacheReadPer1M != nil || p.AudioOutputPer1M != nil)
+		}) {
+			t.Fatalf("GET /prices/reference leaked audio-differential price when disabled: %+v", search.Prices)
+		}
+		callOK(t, app, http.MethodGet, routePrices+"/reference",
+			url.Values{"q": {"gpt-same-audio"}, "limit": {"20"}}, nil, http.StatusOK, &search)
+		if len(search.Prices) != 1 || !hasModel(search.Prices, "gpt-same-audio") {
+			t.Fatalf("GET /prices/reference gpt-same-audio = %+v", search.Prices)
+		}
+	}
+
+	dir := t.TempDir()
+	state1, state2, state3 := filepath.Join(dir, "state1.db"), filepath.Join(dir, "state2.db"), filepath.Join(dir, "state3.db")
+	app, restarted := newAudioApp(), newAudioApp()
+
+	// Exercise hot toggle, schema downgrade/upgrade, DB switches, and reopening persisted audio rates on an older host.
+	for _, step := range []struct {
+		name       string
+		app        *App
+		method     string
+		state      string
+		audioRef   bool
+		hostSchema uint32
+		wantAudio  bool
+	}{
+		{"register disabled on schema 13", app, MethodPluginRegister, state1, false, 13, false},
+		{"hot enable on schema 13", app, MethodPluginReconfigure, state1, true, 13, true},
+		{"hot downgrade to schema 12", app, MethodPluginReconfigure, state1, true, 12, false},
+		{"hot upgrade to schema 14", app, MethodPluginReconfigure, state1, true, 14, true},
+		{"hot disable on schema 13", app, MethodPluginReconfigure, state1, false, 13, false},
+		{"switch db disabled on schema 13", app, MethodPluginReconfigure, state2, false, 13, false},
+		{"switch db enabled on schema 12", app, MethodPluginReconfigure, state3, true, 12, false},
+		{"reopen persisted db on schema 12", restarted, MethodPluginRegister, state1, true, 12, false},
+		{"reconfigure reopened db without schema", restarted, MethodPluginReconfigure, state1, true, 0, false},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			configure(t, step.app, step.method, step.state, step.audioRef, step.hostSchema)
+			assertVisibility(t, step.app, step.wantAudio)
+		})
+	}
+
+	// User-configured custom audio prices remain active regardless of switch and host schema.
+	audioIn, audioRead, audioOut := 12.0, 2.0, 24.0
+	if _, err := restarted.store.UpsertPrice(billing.CustomPrice{
+		ModelID: "custom-audio",
+		PriceRates: billing.PriceRates{
+			InputPer1M: 1, OutputPer1M: 2,
+			AudioInputPer1M: &audioIn, AudioCacheReadPer1M: &audioRead, AudioOutputPer1M: &audioOut,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := restarted.store.ResolveModelPrice("custom-audio", "custom-audio", false)
+	if err != nil || p.Source != billing.PriceSourceCustom ||
+		!rateEq(p.AudioInputPer1M, 12) || !rateEq(p.AudioCacheReadPer1M, 2) || !rateEq(p.AudioOutputPer1M, 24) {
+		t.Fatalf("custom audio price blocked on old host: %+v, err=%v", p, err)
+	}
+	if resp := intercept(t, restarted, "custom-audio"); resp.Terminate {
+		t.Fatalf("custom audio model rejected on old host: %+v", resp)
 	}
 }

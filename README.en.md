@@ -56,6 +56,7 @@ plugins:
 
       # Billing
       allow_unpriced_models: false       # Admit unpriced models and record usage at zero cost
+      audio_reference_prices: false      # Use separate audio rates from models.dev (CPA 8.1.21+)
       codex_fast_mode_billing: false     # Charge 2.5× for Codex requests sent upstream at the priority tier
       cny_per_usd: 7                     # CNY per USD
 

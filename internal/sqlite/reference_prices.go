@@ -151,15 +151,21 @@ func (d *DB) ReferencePriceCandidates(ctx context.Context, keys []string) ([]bil
 	return scanReferencePrices(rows)
 }
 
-func (d *DB) SearchReferencePrices(ctx context.Context, query string, limit int) ([]billing.ReferencePrice, error) {
+func (d *DB) SearchReferencePrices(ctx context.Context, query string, limit int, allowAudio bool) ([]billing.ReferencePrice, error) {
 	query = billing.NormalizeModelID(query)
 	if query == "" {
 		return []billing.ReferencePrice{}, nil
 	}
 	key := billing.ReferenceModelKey(billing.ModelWithoutThinkingSuffix(query))
+	audioFilter := ""
+	if !allowAudio {
+		audioFilter = ` AND json_extract(rates_json, '$.audio_input_per_1m') IS NULL
+            AND json_extract(rates_json, '$.audio_cache_read_per_1m') IS NULL
+            AND json_extract(rates_json, '$.audio_output_per_1m') IS NULL`
+	}
 	rows, err := d.db.QueryContext(ctx, `
         SELECT provider_id, model_id, is_canonical, lab_id, lab_name, rates_json FROM reference_prices
-        WHERE rates_json IS NOT NULL AND (
+        WHERE rates_json IS NOT NULL`+audioFilter+` AND (
             match_key = ? OR instr(lower(provider_id || '/' || model_id), ?) > 0
         )
         ORDER BY CASE

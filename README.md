@@ -56,6 +56,7 @@ plugins:
 
       # 计费
       allow_unpriced_models: false       # 允许未定价模型，以零费用记录用量
+      audio_reference_prices: false      # 使用 models.dev 的独立音频价格，需 CPA 8.1.21 或更高版本
       codex_fast_mode_billing: false     # 以 priority 档位发往上游的 Codex 请求按 2.5 倍计费
       cny_per_usd: 7                     # 1 美元兑换的人民币数
 

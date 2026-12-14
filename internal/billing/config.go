@@ -21,10 +21,18 @@ type Config struct {
 	CodexFastModeBilling      bool          `yaml:"codex_fast_mode_billing"`
 	RequestEventRetentionDays RetentionDays `yaml:"request_event_retention_days"`
 	AllowUnpricedModels       bool          `yaml:"allow_unpriced_models"`
+	AudioReferencePrices      bool          `yaml:"audio_reference_prices"`
 	CNYPerUSD                 ExchangeRate  `yaml:"cny_per_usd"`
 	MaskAPIKeyViewEmails      bool          `yaml:"mask_api_key_view_emails"`
 	AllowAPIKeyQuotaReset     bool          `yaml:"allow_api_key_quota_reset"`
 	Routing                   RoutingConfig `yaml:"routing"`
+
+	// HostSupportsAudioTokens records the negotiated host capability separately from the YAML switch.
+	HostSupportsAudioTokens bool `yaml:"-" json:"-"`
+}
+
+func (c Config) AllowAudioReferencePrices() bool {
+	return c.AudioReferencePrices && c.HostSupportsAudioTokens
 }
 
 type RetentionDays int

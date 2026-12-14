@@ -14,11 +14,11 @@ import (
 )
 
 type memoryReferencePriceRepository struct {
-	mu                      sync.Mutex
-	metadata                ReferencePriceMetadata
-	prices                  []ReferencePrice
-	reads, imports, touches int
-	fail                    error
+	mu                                sync.Mutex
+	metadata                          ReferencePriceMetadata
+	prices                            []ReferencePrice
+	reads, searches, imports, touches int
+	fail                              error
 }
 
 func (r *memoryRepository) OpenReferencePrices() (ReferencePriceRepository, error) {
@@ -87,8 +87,32 @@ func (r *memoryReferencePriceRepository) ReferencePriceCandidates(_ context.Cont
 	return prices, r.fail
 }
 
-func (r *memoryReferencePriceRepository) SearchReferencePrices(context.Context, string, int) ([]ReferencePrice, error) {
-	return nil, errors.New("unexpected reference price search")
+func (r *memoryReferencePriceRepository) SearchReferencePrices(_ context.Context, query string, limit int, allowAudio bool) ([]ReferencePrice, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.searches++
+	if r.fail != nil {
+		return nil, r.fail
+	}
+	query = NormalizeModelID(query)
+	if query == "" {
+		return []ReferencePrice{}, nil
+	}
+	key := ReferenceModelKey(ModelWithoutThinkingSuffix(query))
+	results := []ReferencePrice{}
+	for _, price := range r.prices {
+		if !referencePriceRatesAllowed(price.PriceRates, allowAudio) {
+			continue
+		}
+		full := NormalizeModelID(price.ProviderID + "/" + price.ModelID)
+		if ReferenceModelKey(price.ModelID) == key || strings.Contains(full, query) {
+			results = append(results, price)
+			if len(results) == limit {
+				break
+			}
+		}
+	}
+	return results, nil
 }
 
 func newReferencePriceStore(t *testing.T, age time.Duration) (*Store, *memoryReferencePriceRepository) {
@@ -582,5 +606,163 @@ func TestReferenceRequestSuffixIsRemovedOnce(t *testing.T) {
 	}
 	if keys := referencePriceKeys("model", "auto(high)"); len(keys) != 1 || keys[0] != "model" {
 		t.Fatalf("auto request became a reference model: %v", keys)
+	}
+}
+
+func TestAudioReferencePricesPolicyAndHotReconfigure(t *testing.T) {
+	store, repository := newReferencePriceStore(t, 0)
+	repository.prices = []ReferencePrice{
+		{
+			ProviderID: "maker", ModelID: "audio-chat", IsCanonical: true, Lab: ModelLab{ID: "maker", Name: "Maker"},
+			PriceRates: &PriceRates{
+				InputPer1M: 1, OutputPer1M: 2, CacheReadPer1M: float64Ptr(0.25),
+				AudioInputPer1M: float64Ptr(3), AudioOutputPer1M: float64Ptr(10),
+			},
+		},
+		{ProviderID: "reseller", ModelID: "audio-chat", PriceRates: &PriceRates{InputPer1M: 1, OutputPer1M: 2}},
+		{ProviderID: "maker", ModelID: "audio-zero", IsCanonical: true, PriceRates: &PriceRates{InputPer1M: 1, OutputPer1M: 2, AudioInputPer1M: float64Ptr(0)}},
+		{ProviderID: "maker", ModelID: "audio-cache-only", IsCanonical: true, PriceRates: &PriceRates{InputPer1M: 1, OutputPer1M: 2, AudioCacheReadPer1M: float64Ptr(0.5)}},
+		{ProviderID: "maker", ModelID: "text-same-audio", IsCanonical: true, PriceRates: &PriceRates{InputPer1M: 1, OutputPer1M: 2}},
+	}
+
+	models := []string{"audio-chat", "audio-zero", "audio-cache-only", "text-same-audio"}
+	baseCfg := store.Config()
+	for i, step := range []struct {
+		name                 string
+		switchOn, host, want bool
+	}{
+		{"default off/old host", false, false, false},
+		{"on/old host", true, false, false},
+		{"off/new host", false, true, false},
+		{"on/new host", true, true, true},
+		{"hot disable", false, true, false},
+		{"hot re-enable", true, true, true},
+		{"hot host downgrade", true, false, false},
+	} {
+		cfg := baseCfg
+		cfg.AudioReferencePrices, cfg.HostSupportsAudioTokens = step.switchOn, step.host
+		if err := store.Configure(cfg); err != nil {
+			t.Fatalf("%s: Configure: %v", step.name, err)
+		}
+		gotCfg := store.Config()
+		if gotCfg.AudioReferencePrices != step.switchOn || gotCfg.HostSupportsAudioTokens != step.host ||
+			gotCfg.AllowAudioReferencePrices() != step.want {
+			t.Fatalf("%s: config = %+v, want switch=%t host=%t active=%t", step.name, gotCfg, step.switchOn, step.host, step.want)
+		}
+
+		// Two lookups per model verify LRU hits across every policy transition.
+		readsBefore := repository.reads
+		for range 2 {
+			for _, m := range models {
+				p, _, err := store.ResolveModelPrice(m, m, false)
+				wantRef := step.want || m == "text-same-audio"
+				if err != nil || (p.Source == PriceSourceReference) != wantRef {
+					t.Fatalf("%s: ResolveModelPrice(%q) = %+v, err=%v, wantRef=%t", step.name, m, p, err, wantRef)
+				}
+				if m == "audio-chat" && step.want && (p.CacheReadPer1M != 0.25 ||
+					p.AudioInputPer1M == nil || *p.AudioInputPer1M != 3 ||
+					p.AudioCacheReadPer1M != nil ||
+					p.AudioOutputPer1M == nil || *p.AudioOutputPer1M != 10) {
+					t.Fatalf("%s: audio-chat rates = %+v", step.name, p)
+				}
+				if m == "text-same-audio" && p.InputPer1M != 1 {
+					t.Fatalf("%s: standard model rates = %+v", step.name, p)
+				}
+			}
+		}
+		wantReads := 0
+		if i == 0 {
+			wantReads = len(models)
+		}
+		if got := repository.reads - readsBefore; got != wantReads {
+			t.Fatalf("%s: DB reads = %d, want %d", step.name, got, wantReads)
+		}
+
+		rows, err := store.ModelPriceRows(models, false)
+		if err != nil || len(rows) != len(models) || rows[0].Lab != (ModelLab{ID: "maker", Name: "Maker"}) {
+			t.Fatalf("%s: ModelPriceRows = %+v, err=%v", step.name, rows, err)
+		}
+		for _, row := range rows {
+			if wantRef := step.want || row.ModelID == "text-same-audio"; (row.Source == PriceSourceReference) != wantRef {
+				t.Fatalf("%s: row %s = %+v, wantRef=%t", step.name, row.ModelID, row, wantRef)
+			}
+		}
+
+		wantFound := 0
+		if step.want {
+			wantFound = 3
+		}
+		if found, err := store.SearchReferencePrices("maker/audio", 20); err != nil || len(found) != wantFound {
+			t.Fatalf("%s: SearchReferencePrices(audio) = %+v, err=%v, want %d", step.name, found, err, wantFound)
+		}
+		if stdFound, err := store.SearchReferencePrices("text-same-audio", 20); err != nil || len(stdFound) != 1 {
+			t.Fatalf("%s: SearchReferencePrices(standard) = %+v, err=%v", step.name, stdFound, err)
+		}
+	}
+}
+
+func TestSearchReferencePricesFiltersAudioAndBackfillsLimit(t *testing.T) {
+	store, repository := newReferencePriceStore(t, 0)
+	repository.prices = []ReferencePrice{
+		{ProviderID: "openai", ModelID: "gpt-4o-audio-1", PriceRates: &PriceRates{InputPer1M: 2, OutputPer1M: 8, AudioInputPer1M: float64Ptr(40)}},
+		{ProviderID: "openai", ModelID: "gpt-4o-audio-2", PriceRates: &PriceRates{InputPer1M: 2, OutputPer1M: 8, AudioOutputPer1M: float64Ptr(80)}},
+		{ProviderID: "openai", ModelID: "gpt-4o", PriceRates: &PriceRates{InputPer1M: 5, OutputPer1M: 15}},
+		{ProviderID: "openai", ModelID: "gpt-4o-mini", PriceRates: &PriceRates{InputPer1M: 0.15, OutputPer1M: 0.6}},
+	}
+	results, err := store.SearchReferencePrices("gpt-4o", 2)
+	if err != nil || len(results) != 2 || results[0].ModelID != "gpt-4o" || results[1].ModelID != "gpt-4o-mini" || repository.searches != 1 {
+		t.Fatalf("filtered search = %+v, searches=%d, err=%v", results, repository.searches, err)
+	}
+	cfg := store.Config()
+	cfg.AudioReferencePrices, cfg.HostSupportsAudioTokens = true, true
+	if err := store.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	results, err = store.SearchReferencePrices("gpt-4o", 2)
+	if err != nil || len(results) != 2 || results[0].ModelID != "gpt-4o-audio-1" || results[1].ModelID != "gpt-4o-audio-2" {
+		t.Fatalf("enabled search = %+v, err=%v", results, err)
+	}
+}
+
+func TestAudioReferencePricesAcrossDatabaseSwitch(t *testing.T) {
+	audioEntry := ReferencePrice{
+		ProviderID: "maker", ModelID: "audio-chat", IsCanonical: true,
+		PriceRates: &PriceRates{InputPer1M: 1, OutputPer1M: 2, AudioInputPer1M: float64Ptr(5)},
+	}
+	store := NewStore(func(string) (Repository, error) {
+		return &memoryRepository{
+			state: NewState(),
+			referencePrices: &memoryReferencePriceRepository{
+				metadata: ReferencePriceMetadata{
+					SourceURL: ModelsDevPricesURL, ContentHash: "h1", Version: 1,
+					FetchedAt: time.Now(), ModelCount: 1, Usable: true,
+				},
+				prices: []ReferencePrice{audioEntry},
+			},
+		}, nil
+	}, nil)
+	t.Cleanup(store.Close)
+
+	for i, tc := range []struct{ switchOn, host, want bool }{
+		{true, true, true},
+		{false, true, false},
+		{true, false, false},
+		{true, true, true},
+	} {
+		cfg := DefaultConfig()
+		cfg.StateFile = fmt.Sprintf("%s/db-%d.db", t.TempDir(), i)
+		cfg.AudioReferencePrices, cfg.HostSupportsAudioTokens = tc.switchOn, tc.host
+		if err := store.Configure(cfg); err != nil {
+			t.Fatalf("step %d Configure: %v", i, err)
+		}
+		if p, _, err := store.ResolveModelPrice("audio-chat", "audio-chat", false); err != nil || (p.Source == PriceSourceReference) != tc.want {
+			t.Fatalf("step %d ResolveModelPrice = %+v, err=%v, want=%t", i, p, err, tc.want)
+		}
+		if rows, err := store.ModelPriceRows([]string{"audio-chat"}, false); err != nil || len(rows) != 1 || (rows[0].Source == PriceSourceReference) != tc.want {
+			t.Fatalf("step %d ModelPriceRows = %+v, err=%v, want=%t", i, rows, err, tc.want)
+		}
+		if found, err := store.SearchReferencePrices("audio-chat", 10); err != nil || (len(found) == 1) != tc.want {
+			t.Fatalf("step %d SearchReferencePrices = %+v, err=%v, want=%t", i, found, err, tc.want)
+		}
 	}
 }

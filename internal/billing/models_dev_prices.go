@@ -129,28 +129,20 @@ func modelsDevID(id, defaultID string) string {
 }
 
 func modelsDevPriceRates(value *modelsDevCost) *PriceRates {
-	// Billing supports one context threshold and no separate audio/reasoning rates.
+	// Billing supports one context threshold, optional static audio rates, and no separate reasoning rates.
 	if value == nil || value.Input == nil || value.Output == nil || len(value.Tiers) > 1 ||
-		!optionalPriceMatches(value.Reasoning, value.Output) ||
-		!optionalPriceMatches(value.InputAudio, value.Input) ||
-		!optionalPriceMatches(value.OutputAudio, value.Output) {
+		!optionalPriceMatches(value.Reasoning, value.Output) {
 		return nil
 	}
-	rates := &PriceRates{
-		InputPer1M:      *value.Input,
-		OutputPer1M:     *value.Output,
-		CacheReadPer1M:  value.CacheRead,
-		CacheWritePer1M: value.CacheWrite,
-	}
+	var tier modelsDevCostTier
+	var longContext *LongContextPrice
 	if len(value.Tiers) == 1 {
-		tier := value.Tiers[0]
+		tier = value.Tiers[0]
 		if tier.Tier.Type != "context" || tier.Tier.Size <= 0 || tier.Input == nil || tier.Output == nil ||
-			!optionalPriceMatches(tier.Reasoning, tier.Output) ||
-			!optionalPriceMatches(tier.InputAudio, tier.Input) ||
-			!optionalPriceMatches(tier.OutputAudio, tier.Output) {
+			!optionalPriceMatches(tier.Reasoning, tier.Output) {
 			return nil
 		}
-		rates.LongContext = &LongContextPrice{
+		longContext = &LongContextPrice{
 			ThresholdInputTokens: tier.Tier.Size,
 			InputPer1M:           *tier.Input,
 			OutputPer1M:          *tier.Output,
@@ -158,7 +150,37 @@ func modelsDevPriceRates(value *modelsDevCost) *PriceRates {
 			CacheWritePer1M:      tier.CacheWrite,
 		}
 	}
-	return rates
+	audioInput, ok := modelsDevAudioRate(value.Input, value.InputAudio, tier.Input, tier.InputAudio)
+	if !ok {
+		return nil
+	}
+	audioOutput, ok := modelsDevAudioRate(value.Output, value.OutputAudio, tier.Output, tier.OutputAudio)
+	if !ok {
+		return nil
+	}
+	return &PriceRates{
+		InputPer1M:       *value.Input,
+		OutputPer1M:      *value.Output,
+		CacheReadPer1M:   value.CacheRead,
+		CacheWritePer1M:  value.CacheWrite,
+		AudioInputPer1M:  audioInput,
+		AudioOutputPer1M: audioOutput,
+		LongContext:      longContext,
+	}
+}
+
+// Only rates that inherit each tier's standard rate or share one static audio rate across tiers are representable.
+func modelsDevAudioRate(baseStandard, baseAudio, tierStandard, tierAudio *float64) (*float64, bool) {
+	if (baseAudio != nil && invalidAmount(*baseAudio)) || (tierAudio != nil && invalidAmount(*tierAudio)) {
+		return nil, false
+	}
+	if optionalPriceMatches(baseAudio, baseStandard) && (tierStandard == nil || optionalPriceMatches(tierAudio, tierStandard)) {
+		return nil, true
+	}
+	if tierStandard == nil || (baseAudio != nil && tierAudio != nil && *baseAudio == *tierAudio) {
+		return baseAudio, true
+	}
+	return nil, false
 }
 
 func optionalPriceMatches(special, standard *float64) bool {

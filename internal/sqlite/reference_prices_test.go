@@ -246,11 +246,11 @@ func TestReferencePricesQueriesMatchKeysAndPreservesIdentity(t *testing.T) {
 			t.Fatalf("lookup %q: rows=%+v err=%v", test.name, rows, err)
 		}
 	}
-	results, err := database.SearchReferencePrices(ctx, "gpt-x", 10)
+	results, err := database.SearchReferencePrices(ctx, "gpt-x", 10, false)
 	if err != nil || len(results) != 2 || results[0].ProviderID == results[1].ProviderID {
 		t.Fatalf("search lost provider identity: %+v, %v", results, err)
 	}
-	results, err = database.SearchReferencePrices(ctx, "gpt-z", 10)
+	results, err = database.SearchReferencePrices(ctx, "gpt-z", 10, false)
 	if err != nil || len(results) != 0 {
 		t.Fatal("missing rates offered as a reference price", results, err)
 	}
@@ -287,7 +287,7 @@ func TestReferencePriceSearchNormalizesModelsAndRanksSourcesBeforeLimit(t *testi
 		t.Fatal(err)
 	}
 	for _, query := range []string{model, "codex/" + model, " claude/" + model + "(xhigh) "} {
-		results, err := database.SearchReferencePrices(ctx, query, 20)
+		results, err := database.SearchReferencePrices(ctx, query, 20, false)
 		if err != nil || len(results) != 20 {
 			t.Fatalf("search %q returned %d results: %v", query, len(results), err)
 		}
@@ -313,15 +313,41 @@ func TestReferencePriceSearchNormalizesModelsAndRanksSourcesBeforeLimit(t *testi
 		{"deepseek-v4", "deepseek", model},
 		{"codex/" + model + "-vision-exp(high)", "deepseek", model + "-vision-exp"},
 	} {
-		results, err := database.SearchReferencePrices(ctx, test.query, 1)
+		results, err := database.SearchReferencePrices(ctx, test.query, 1, false)
 		if err != nil || len(results) != 1 || results[0].ProviderID != test.provider || results[0].ModelID != test.model {
 			t.Fatalf("search %q = %+v, %v", test.query, results, err)
 		}
 	}
 	for _, query := range []string{"", " ", "codex/deepseek-v4-missing(high)", "deepseek-v4-*"} {
-		results, err := database.SearchReferencePrices(ctx, query, 20)
+		results, err := database.SearchReferencePrices(ctx, query, 20, false)
 		if err != nil || len(results) != 0 {
 			t.Fatalf("unmatched search %q = %+v, %v", query, results, err)
 		}
+	}
+}
+
+func TestReferencePriceSearchFiltersAudioRatesBeforeLimit(t *testing.T) {
+	database := openTestDB(t)
+	ctx := context.Background()
+	zero, audioIn, audioOut := 0.0, 40.0, 80.0
+	prices := []billing.ReferencePrice{
+		{ProviderID: "a-audio", ModelID: "gpt-4o-audio-in", IsCanonical: true, PriceRates: &billing.PriceRates{InputPer1M: 2, OutputPer1M: 8, AudioInputPer1M: &audioIn}},
+		{ProviderID: "a-audio", ModelID: "gpt-4o-audio-zero-in", IsCanonical: true, PriceRates: &billing.PriceRates{InputPer1M: 2, OutputPer1M: 8, AudioInputPer1M: &zero}},
+		{ProviderID: "a-audio", ModelID: "gpt-4o-audio-zero-cache", IsCanonical: true, PriceRates: &billing.PriceRates{InputPer1M: 2, OutputPer1M: 8, AudioCacheReadPer1M: &zero}},
+		{ProviderID: "a-audio", ModelID: "gpt-4o-audio-out", IsCanonical: true, PriceRates: &billing.PriceRates{InputPer1M: 2, OutputPer1M: 8, AudioOutputPer1M: &audioOut}},
+		{ProviderID: "z-standard", ModelID: "gpt-4o-text-1", PriceRates: &billing.PriceRates{InputPer1M: 5, OutputPer1M: 15}},
+		{ProviderID: "z-standard", ModelID: "gpt-4o-text-2", PriceRates: &billing.PriceRates{InputPer1M: 0.15, OutputPer1M: 0.6}},
+	}
+	metadata := billing.ReferencePriceMetadata{ContentHash: "audio-search", Version: 1, ModelCount: len(prices), FetchedAt: time.Now()}
+	if err := database.SaveReferencePrices(ctx, metadata, prices); err != nil {
+		t.Fatal(err)
+	}
+	filtered, err := database.SearchReferencePrices(ctx, "gpt-4o", 2, false)
+	if err != nil || len(filtered) != 2 || filtered[0].ModelID != "gpt-4o-text-1" || filtered[1].ModelID != "gpt-4o-text-2" {
+		t.Fatalf("filtered SQL search(limit=2) = %+v, err=%v", filtered, err)
+	}
+	enabled, err := database.SearchReferencePrices(ctx, "gpt-4o", 2, true)
+	if err != nil || len(enabled) != 2 || enabled[0].ModelID != "gpt-4o-audio-in" || enabled[1].ModelID != "gpt-4o-audio-out" {
+		t.Fatalf("enabled SQL search(limit=2) = %+v, err=%v", enabled, err)
 	}
 }
