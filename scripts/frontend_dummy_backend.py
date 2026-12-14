@@ -455,6 +455,7 @@ AUTH_FILES = [
         "unavailable": False,
         "priority": 0,
         "weight": 1,
+        "requires_sign_in": True,
         "quota_supported": True,
     },
     {
@@ -475,12 +476,13 @@ AUTH_FILES = [
         "disabled": False,
         "unavailable": False,
         "priority": 1,
+        "quota_blocked": True,
         "quota_supported": True,
     },
 ]
 
 # Auth file fields that only CPA's v8 credential list reports.
-V8_CREDENTIAL_FIELDS = ("organization_type", "rate_limit_tier")
+V8_CREDENTIAL_FIELDS = ("organization_type", "rate_limit_tier", "requires_sign_in", "quota_blocked")
 
 # CPA v8's groups of configured upstream API keys, with the auth index CPA injects for each loaded
 # credential. Keys are synthetic; a disabled compatible provider is not loaded, so it has none.
@@ -2058,10 +2060,15 @@ def payload_for(path, query):
         return {"entries": entries[:limit], "level_counts": counts,
                 "next_before_id": entries[limit - 1]["id"] if len(entries) > limit else 0}
     if path in ("/v0/management/auth-files", "/v8/management/credentials"):
-        fields = ("auth_index", "id_token", *(V8_CREDENTIAL_FIELDS if path.startswith("/v8/") else ()))
+        fields = ("auth_index", "id_token", "weight", *(V8_CREDENTIAL_FIELDS if path.startswith("/v8/") else ()))
         return {"files": [{field: item[field] for field in fields if field in item} for item in AUTH_FILES]}
     if path == f"{API_BASE}/auth-files":
-        return {"files": auth_file_views(AUTH_FILES, query)}
+        files = auth_file_views(AUTH_FILES, query)
+        if query.get("include_weight") == ["false"]:
+            for view in files:
+                del view["weight"]
+                view["weight_editable"] = True
+        return {"files": files}
     if path == f"{API_BASE}/auth-files/quota":
         return auth_file_quota(query)
     if path == f"{API_BASE}/auth-files/history":

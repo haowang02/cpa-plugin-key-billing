@@ -61,8 +61,17 @@ function authFileMeta(file) {
     plan && authPlanTag(file.category, plan),
     authPlanExpiryTag(file),
     credentialRoutingTag(file),
-    file.unavailable && el("span", { class: "tag bad", text: m("ui.unavailable") })
+    authFileStates(file).map(([tone, text]) => el("span", { class: "tag " + tone, text }))
   );
+}
+
+// The reasons CPA names replace the generic state.
+function authFileStates(file) {
+  const reasons = [
+    file.requires_sign_in && ["bad", m("ui.auth_requires_sign_in")],
+    file.quota_blocked && ["warn", m("ui.auth_quota_blocked")]
+  ].filter(Boolean);
+  return reasons.length || !file.unavailable ? reasons : [["bad", m("ui.unavailable")]];
 }
 
 // Plan tones are per provider: a Claude Pro is not a Codex Pro 200.
@@ -164,19 +173,62 @@ function authFilePlan(file) {
   return file.quota?.plan || (file.category === "claude" && CLAUDE_ORGANIZATION_PLANS.get(file.organization_type)) || null;
 }
 
-async function readCPAAuthSubscriptions() {
+function validAuthWeight(value) { return Number.isSafeInteger(value) && value >= 0 ? value : undefined; }
+
+function nonEmptyText(value) { return typeof value === "string" && value.trim() ? value : undefined; }
+
+// A repeated auth_index maps to null, because it identifies neither file.
+function filesByAuthIndex(files) {
+  const indexed = new Map();
+  for (const file of files) {
+    const index = nonEmptyText(file?.auth_index);
+    if (index) indexed.set(index, indexed.has(index) ? null : file);
+  }
+  return indexed;
+}
+
+// Picks only the fields the page shows. CPA omits the default weight, so only an absent field means 1.
+function cpaCredentialFields(file) {
+  return {
+    subscription_until: Date.parse(nonEmptyText(file.id_token?.chatgpt_subscription_active_until)),
+    organization_type: nonEmptyText(file.organization_type),
+    weight: file.runtime_only === true ? undefined : validAuthWeight(file.weight === undefined ? 1 : file.weight),
+    requires_sign_in: file.requires_sign_in === true,
+    quota_blocked: file.quota_blocked === true
+  };
+}
+
+// Null means the list is unavailable.
+async function readCPACredentials() {
   try {
     const opts = { keepSessionOnForbidden: true };
     const { payload } = await readManagement("credentials", () => api("GET", "/v0/management/auth-files", null, opts), opts);
-    return new Map(
-      payload.files.map((file) => [
-        file.auth_index,
-        { until: Date.parse(file.id_token?.chatgpt_subscription_active_until), organizationType: file.organization_type }
-      ])
-    );
+    return filesByAuthIndex(requireArray(payload?.files, m("ui.auth_files")));
   } catch (err) {
     if (err instanceof AuthError || err instanceof StaleRequestError) throw err;
-    return new Map();
+    return null;
+  }
+}
+
+async function readAdminAuthFiles(range) {
+  const generation = sessionGeneration;
+  const path = "/auth-files?" + new URLSearchParams(range);
+  const [{ files }, credentials] = await Promise.all([plugin("GET", path + "&include_weight=false"), readCPACredentials()]);
+  if (generation !== sessionGeneration) throw new StaleRequestError();
+  if (credentials) {
+    const listed = filesByAuthIndex(files);
+    return files.map((file) => {
+      const credential = listed.get(file.auth_index) && credentials.get(file.auth_index);
+      const fields = credential ? cpaCredentialFields(credential) : {};
+      // A plugin version without the marker sends the weight itself.
+      return { ...file, ...fields, weight: file.weight_editable === true ? fields.weight : validAuthWeight(file.weight) };
+    });
+  }
+  if (!files.some((file) => file.weight_editable)) return files;
+  // Without CPA's list the plugin reads the weights itself; the files stay usable if that fails too.
+  try { return (await plugin("GET", path)).files; } catch (error) {
+    if (error instanceof AuthError || error instanceof StaleRequestError) throw error;
+    return files;
   }
 }
 
@@ -186,20 +238,8 @@ function readAuthFiles(account, reload = false) {
     JSON.stringify(sharedTimeRanges[role]),
     async () => {
       const range = selectedRange(account);
-      const path = "/auth-files?" + new URLSearchParams(range);
-      const [result, subscriptions] = await Promise.all([
-        account ? accountAPI(path) : plugin("GET", path),
-        account ? null : readCPAAuthSubscriptions()
-      ]);
-      return result.files.map((file) => {
-        const subscription = subscriptions?.get(file.auth_index);
-        return {
-          ...file,
-          subscription_until: subscription?.until,
-          organization_type: subscription?.organizationType,
-          usage_query: { auth_index: file.auth_index, ...range }
-        };
-      });
+      const files = account ? (await accountAPI("/auth-files?" + new URLSearchParams(range))).files : await readAdminAuthFiles(range);
+      return files.map((file) => ({ ...file, usage_query: { auth_index: file.auth_index, ...range } }));
     },
     reload
   );
@@ -232,7 +272,8 @@ function filteredAuthFiles(account) {
     if (!matchesStatus(status, file.disabled)) return false;
     if (category && file.category !== category) return false;
     if (!term) return true;
-    return [file.note, file.name, file.title, authFilePlan(file), file.category].some((value) =>
+    const states = authFileStates(file).map(([, text]) => text);
+    return [file.note, file.name, file.title, authFilePlan(file), file.category, ...states].some((value) =>
       String(value || "").toLocaleLowerCase().includes(term)
     );
   });

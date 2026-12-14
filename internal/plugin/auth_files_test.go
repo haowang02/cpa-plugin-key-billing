@@ -90,6 +90,85 @@ func TestAuthFilesExposeOnlyDisplayFieldsInCategoryOrder(t *testing.T) {
 	}
 }
 
+func TestAuthFilesSkipCredentialReadsOnlyForAdministratorsWithoutWeights(t *testing.T) {
+	app := newConfiguredApp(t)
+	if _, err := app.store.SyncKeys([]string{accountTestKeyA}, false); err != nil {
+		t.Fatal(err)
+	}
+	list := authFileHost(`[
+		{"id":"one","auth_index":"c-1","name":"one.json","provider":"codex","path":"/dummy/one.json","priority":7,"unavailable":true},
+		{"id":"two","auth_index":"c-2","name":"two.json","provider":"codex","path":"/dummy/two.json","disabled":true},
+		{"id":"three","auth_index":"c-3","name":"virtual.json","provider":"codex","path":"/dummy/three.json","runtime_only":true},
+		{"id":"four","auth_index":"c-4","name":"without-path.json","provider":"codex","path":" "}
+	]`)
+	lists, reads := 0, 0
+	app.SetHostCaller(func(method string, payload any) (json.RawMessage, error) {
+		switch method {
+		case hostAuthList:
+			lists++
+		case hostAuthGet:
+			reads++
+			return json.RawMessage(`{"json":{"weight":3,"access_token":"dummy-secret"}}`), nil
+		}
+		return list(method, payload)
+	})
+	read := func(apiKey string, query url.Values) []authFileView {
+		t.Helper()
+		lists, reads = 0, 0
+		var response ManagementResponse
+		if apiKey != "" {
+			response = callAccount(t, app, routeAuthFiles, apiKey, query)
+		} else {
+			response = callManagement(t, app, http.MethodGet, routeAuthFiles, query, nil)
+		}
+		var payload authFileListResponse
+		if err := json.Unmarshal(response.Body, &payload); err != nil || response.StatusCode != http.StatusOK || len(payload.Files) != 4 {
+			t.Fatalf("status = %d, error = %v, body = %s", response.StatusCode, err, response.Body)
+		}
+		for _, forbidden := range []string{"dummy-secret", "/dummy/"} {
+			if strings.Contains(string(response.Body), forbidden) {
+				t.Fatalf("response leaked %q: %s", forbidden, response.Body)
+			}
+		}
+		return payload.Files
+	}
+
+	withoutWeights := url.Values{"include_weight": {"false"}}
+	full := read("", nil)
+	if lists != 1 || reads != 2 {
+		t.Fatalf("default read made %d list and %d credential calls, want 1 and 2", lists, reads)
+	}
+	light := read("", withoutWeights)
+	if lists != 1 || reads != 0 {
+		t.Fatalf("read without weights made %d list and %d credential calls, want 1 and 0", lists, reads)
+	}
+	for i := range full {
+		editable := full[i].AuthIndex == "c-1" || full[i].AuthIndex == "c-2"
+		if (full[i].Weight != nil) != editable || full[i].WeightEditable {
+			t.Fatalf("default view changed: %+v", full[i])
+		}
+		if light[i].Weight != nil || light[i].WeightEditable != editable {
+			t.Fatalf("view without weights = %+v, want editable %t", light[i], editable)
+		}
+		full[i].Weight, light[i].WeightEditable = nil, false
+	}
+	if !reflect.DeepEqual(light, full) {
+		t.Fatalf("other fields differ without weights: %+v, want %+v", light, full)
+	}
+
+	for name, query := range map[string]url.Values{"default": nil, "include_weight=false": withoutWeights} {
+		files := read(accountTestKeyA, query)
+		if lists != 1 || reads != 2 {
+			t.Fatalf("account %s made %d list and %d credential calls, want 1 and 2", name, lists, reads)
+		}
+		for _, file := range files {
+			if file.WeightEditable {
+				t.Fatalf("account %s received the administrator's marker: %+v", name, file)
+			}
+		}
+	}
+}
+
 func TestAccountAuthFilesRequireTrackedAPIKey(t *testing.T) {
 	app := newConfiguredApp(t)
 	hostCalls := 0

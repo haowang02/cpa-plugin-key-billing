@@ -255,6 +255,8 @@
   "ui.upstream_returned_http_value": "上游返回 HTTP {v0}",
   "ui.disabled": "已停用",
   "ui.unavailable": "不可用",
+  "ui.auth_requires_sign_in": "需重新登录",
+  "ui.auth_quota_blocked": "额度受限",
   "ui.quota_queries_are_not_supported_for_this_auth_file_type": "该认证文件类型暂不支持额度查询",
   "ui.reset_provider_quota": "重置 {v0} 限额",
   "ui.available_reset_count": "次可用重置次数。",

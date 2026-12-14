@@ -31,6 +31,7 @@ type authFileView struct {
 	Unavailable        bool                         `json:"unavailable"`
 	Priority           int                          `json:"priority"`
 	Weight             *int64                       `json:"weight,omitempty"`
+	WeightEditable     bool                         `json:"weight_editable,omitempty"`
 	InFlight           int                          `json:"in_flight"`
 	QuotaSupported     bool                         `json:"quota_supported"`
 	QuotaReason        string                       `json:"quota_unavailable_reason,omitempty"`
@@ -52,7 +53,9 @@ func (a *App) authFiles(req ManagementRequest, access viewAccess) ManagementResp
 	if err := timeRangeParams(req.Query, &from, &to); err != nil {
 		return viewErrorResponse(access, err)
 	}
-	files, errList := a.listAuthFiles(access, from, to)
+	// Administrators can take weights from CPA's own list instead of one credential read per file.
+	includeWeight := access.APIKey || req.Query.Get("include_weight") != "false"
+	files, errList := a.readAuthFileViews(access, from, to, includeWeight)
 	if errList != nil {
 		if billing.KindOf(errList) == billing.KindInvalid {
 			return viewErrorResponse(access, errList)
@@ -166,6 +169,11 @@ func (a *App) resolveAuthFile(req ManagementRequest, access viewAccess) (*hostAu
 }
 
 func (a *App) listAuthFiles(access viewAccess, from, to time.Time) ([]authFileView, error) {
+	return a.readAuthFileViews(access, from, to, true)
+}
+
+// Without weights, each view only marks whether its weight is editable.
+func (a *App) readAuthFileViews(access viewAccess, from, to time.Time, includeWeight bool) ([]authFileView, error) {
 	files, errList := a.listHostAuthFiles()
 	if errList != nil {
 		return nil, errList
@@ -189,13 +197,19 @@ func (a *App) listAuthFiles(access viewAccess, from, to time.Time) ([]authFileVi
 		}
 		category := authCategory(file.Provider)
 		quotaSupported, quotaReason := authQuotaAvailability(file, category)
-		views = append(views, authFileView{
+		view := authFileView{
 			AuthIndex: file.AuthIndex, Name: file.Name, Title: authFileTitle(file), Note: cleanText(file.Note), Category: category,
-			Disabled: file.Disabled, Unavailable: file.Unavailable, Priority: file.Priority, Weight: a.authFileWeight(file),
+			Disabled: file.Disabled, Unavailable: file.Unavailable, Priority: file.Priority,
 			InFlight:       concurrency[billing.CredentialFingerprint(file.ID)],
 			QuotaSupported: quotaSupported, QuotaReason: quotaReason, Revision: authFileRevision(file),
 			QuotaReasonMessage: messages.Literal(quotaReason),
-		})
+		}
+		if includeWeight {
+			view.Weight = a.authFileWeight(file)
+		} else {
+			view.WeightEditable = authFileWeightEditable(file)
+		}
+		views = append(views, view)
 	}
 	indexes := make([]string, len(views))
 	credentials := make([]quotaCredential, len(views))
@@ -252,8 +266,12 @@ func authFileRevision(file hostAuthFile) string {
 	return file.ModTime.UTC().Format(time.RFC3339Nano)
 }
 
+func authFileWeightEditable(file hostAuthFile) bool {
+	return !file.RuntimeOnly && strings.TrimSpace(file.Path) != ""
+}
+
 func (a *App) authFileWeight(file hostAuthFile) *int64 {
-	if file.RuntimeOnly || strings.TrimSpace(file.Path) == "" {
+	if !authFileWeightEditable(file) {
 		return nil
 	}
 	// The list callback omits weight; a failed file read must remain unknown.

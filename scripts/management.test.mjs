@@ -25,7 +25,7 @@ const configRef = (kind, parts) =>
 function pluginResponse({ method, path }, files) {
   if (!path.startsWith(PLUGIN)) return null;
   if (method === "GET" && path.startsWith(PLUGIN + "/ai-providers?")) return { body: { providers: [] } };
-  if (method === "GET" && path.startsWith(PLUGIN + "/auth-files?")) return { body: { files } };
+  if (method === "GET" && path.startsWith(PLUGIN + "/auth-files?")) return typeof files === "function" ? files(path) : { body: { files } };
   return { body: {} };
 }
 
@@ -410,7 +410,7 @@ test("credential and proxied-call routes follow the detected version", async () 
     const { page } = opened;
     page.openCredentialEditor = (title, file, save) => { opened.save = save; };
     const file = { name: "dummy.json", auth_index: "dummy", disabled: false };
-    await page.readCPAAuthSubscriptions();
+    await page.readCPACredentials();
     await page.patchAuthFileStatus(file, false);
     page.editAuthFile(file);
     await opened.save({ priority: 1 });
@@ -488,10 +488,162 @@ test("exact Claude organization types stand in for a missing plan on the adminis
   assert.deepEqual(plain(visible.map((file) => account.page.authFilePlan(file))), cases.map(([, , quota]) => quota?.plan ?? null));
 });
 
+const AUTH_FILES = PLUGIN + "/auth-files?from=a&to=b";
+const LEGACY_CREDENTIALS = "/v0/management/auth-files";
+const weightsOf = (files) => plain(files.map((file) => file.weight ?? null));
+
+// Answers the credential list on v8, or only on v0 as an older panel does.
+const credentialHost = (v8, response) => ({ path }) => (path === (v8 ? CREDENTIALS : LEGACY_CREDENTIALS) ? response : null);
+
+test("administrators take weights from CPA's credential list in one read", async () => {
+  const cases = [
+    ["zero", { weight: 0 }, 0], ["set", { weight: 5 }, 5], ["default", {}, 1], ["negative", { weight: -2 }, null],
+    ["text", { weight: "5" }, null], ["fraction", { weight: 1.5 }, null], ["unsafe", { weight: 2 ** 53 }, null],
+    ["null", { weight: null }, null], ["runtime", { weight: 5, runtime_only: true }, null],
+    ["readonly", { weight: 5 }, null, false], ["missing", null, null], ["repeated", { weight: 5 }, null]
+  ];
+  const files = cases.map(([index, , , editable = true]) => ({ auth_index: index, name: index + ".json", ...(editable && { weight_editable: true }) }));
+  const secret = { access_token: "dummy-secret", path: "/dummy-secret", status_message: "dummy-secret", name: "dummy-secret", extra: "dummy-secret" };
+  const credentials = cases.flatMap(([auth_index, fields]) => (fields ? [{ ...secret, auth_index, ...fields }] : []));
+  credentials.push({ ...secret, auth_index: "repeated", weight: 6 }, { ...secret, auth_index: "" }, { ...secret, weight: 7 }, null);
+  for (const v8 of [true, false]) {
+    const { page, requests } = openPage(credentialHost(v8, { body: { files: credentials } }), { files });
+    const shown = await page.readAuthFiles(false);
+    assert.deepEqual(weightsOf(shown), cases.map(([, , weight]) => weight));
+    assert.deepEqual(plain(shown.map((file) => file.name)), files.map((file) => file.name));
+    assert.ok(!JSON.stringify(shown).includes("dummy-secret"));
+    assert.deepEqual(requests.map(({ path }) => path), [
+      AUTH_FILES + "&include_weight=false", CREDENTIALS, ...(v8 ? [] : [LEGACY_CREDENTIALS])
+    ]);
+    const editable = [];
+    page.openCredentialEditor = (title, file, save, options) => { editable.push(options.weightEditable); };
+    for (const file of shown) page.editAuthFile(file);
+    assert.deepEqual(editable, cases.map(([, , weight]) => weight !== null));
+  }
+});
+
+test("only an auth_index unique on both sides takes CPA's fields", async () => {
+  const until = "2030-01-02T03:04:05Z";
+  const credential = (auth_index, fields) => ({
+    auth_index, weight: 5, organization_type: "claude_max", requires_sign_in: true, quota_blocked: true,
+    id_token: { chatgpt_subscription_active_until: until }, ...fields
+  });
+  const indexes = ["one", "twice", "twice", "repeated", "", undefined];
+  const files = indexes.map((auth_index, index) => ({ auth_index, name: "file-" + index, category: "claude", weight_editable: true }));
+  const credentials = ["one", "twice", "repeated", "repeated", "repeated", "", undefined].map((index) => credential(index));
+  const { page } = openPage(credentialHost(true, { body: { files: credentials } }), { files });
+  const shown = await page.readAuthFiles(false);
+  assert.deepEqual(plain(shown.map((file) => [
+    file.name, file.weight ?? null, page.authFilePlan(file), file.subscription_until ?? null, page.authFileStates(file).length
+  ])), files.map(({ name }, index) => (index ? [name, null, null, null, 0] : [name, 5, "Max", Date.parse(until), 2])));
+
+  const nested = { secret: "dummy-secret" };
+  const invalid = [
+    { organization_type: nested, id_token: { chatgpt_subscription_active_until: nested }, requires_sign_in: nested, quota_blocked: "true" },
+    { organization_type: " ", id_token: { chatgpt_subscription_active_until: 1893553445000 }, requires_sign_in: 1, quota_blocked: null },
+    { organization_type: ["claude_max"], id_token: { chatgpt_subscription_active_until: [until] }, requires_sign_in: "true", quota_blocked: 1 }
+  ];
+  const malformed = openPage(credentialHost(true, { body: { files: invalid.map((fields, index) => credential("file-" + index, fields)) } }), {
+    files: invalid.map((_, index) => ({ auth_index: "file-" + index, category: "claude", weight_editable: true }))
+  });
+  for (const file of await malformed.page.readAuthFiles(false)) {
+    assert.deepEqual([file.organization_type, file.subscription_until, file.requires_sign_in, file.quota_blocked], [undefined, NaN, false, false]);
+    assert.equal(file.weight, 5);
+  }
+});
+
+test("weights from a plugin without the editable marker win over CPA's", async () => {
+  const cases = [["zero", 0, 0], ["set", 4, 4], ["unread", undefined, null], ["negative", -1, null], ["text", "4", null]];
+  const files = cases.map(([auth_index, weight]) => ({ auth_index, name: auth_index, weight }));
+  const credentials = cases.map(([auth_index]) => ({ auth_index, weight: 9, requires_sign_in: true }));
+  const { page, sent } = openPage(credentialHost(true, { body: { files: credentials } }), { files });
+  const shown = await page.readAuthFiles(false);
+  assert.deepEqual(weightsOf(shown), cases.map(([, , weight]) => weight));
+  assert.ok(shown.every((file) => file.requires_sign_in));
+
+  const alone = openPage(credentialHost(true, { status: 500, body: { error: "denied" } }), { files: files.slice(0, 3) });
+  assert.deepEqual(weightsOf(await alone.page.readAuthFiles(false)), [0, 4, null]);
+  for (const opened of [sent, alone.sent])
+    assert.deepEqual(opened("GET", PLUGIN).map(({ path }) => path), [AUTH_FILES + "&include_weight=false"]);
+});
+
+test("without CPA's credential list the plugin reads the weights once", async () => {
+  const light = [{ auth_index: "one", name: "one.json", weight_editable: true }, { auth_index: "two", name: "two.json" }];
+  const full = [{ auth_index: "one", name: "one.json", weight: 4 }, { auth_index: "two", name: "two.json" }];
+  const open = (credentials, { listed = light, fallback = { body: { files: full } }, v8 = true } = {}) =>
+    openPage(credentialHost(v8, credentials), {
+      files: (path) => (path.includes("include_weight=false") ? { body: { files: listed } } : fallback)
+    });
+  const denied = { body: { error: "denied" } };
+  const reads = ({ sent }) => sent("GET", PLUGIN).map(({ path }) => path);
+  const both = [AUTH_FILES + "&include_weight=false", AUTH_FILES];
+
+  for (const v8 of [true, false]) {
+    for (const credentials of [{ ...denied, status: 500 }, { ...denied, status: 403 }, { body: {} }, { body: { files: null } }]) {
+      const opened = open(credentials, { v8 });
+      assert.deepEqual(weightsOf(await opened.page.readAuthFiles(false)), [4, null]);
+      assert.deepEqual(reads(opened), both);
+    }
+  }
+
+  const unread = open({ ...denied, status: 500 }, { fallback: { ...denied, status: 502 } });
+  const shown = await unread.page.readAuthFiles(false);
+  assert.deepEqual([plain(shown.map((file) => file.name)), weightsOf(shown)], [["one.json", "two.json"], [null, null]]);
+  assert.equal(unread.evaluate("authFilesQueries.admin.error"), "");
+  assert.deepEqual(reads(unread), both);
+
+  const fixed = open({ ...denied, status: 500 }, { listed: [light[1]] });
+  assert.deepEqual(weightsOf(await fixed.page.readAuthFiles(false)), [null]);
+  assert.deepEqual(reads(fixed), both.slice(0, 1));
+
+  const expired = open({ ...denied, status: 401 });
+  await assert.rejects(expired.page.readAuthFiles(false), { message: "denied" });
+  assert.deepEqual(reads(expired), both.slice(0, 1));
+});
+
+test("a session change during the credential list starts no further read", async () => {
+  const opened = openPage(({ path }) => {
+    if (path === CREDENTIALS) opened.evaluate("sessionGeneration++");
+    return { status: 500, body: { error: "denied" } };
+  }, { files: [{ auth_index: "one", name: "one.json", weight_editable: true }] });
+  await assert.rejects(opened.page.readAuthFiles(false));
+  assert.deepEqual(opened.requests.map(({ path }) => path), [AUTH_FILES + "&include_weight=false", CREDENTIALS]);
+});
+
+test("sign-in and quota states replace the generic unavailable tag and are searchable", async () => {
+  const signIn = ["tag bad", "ui.auth_requires_sign_in"], blocked = ["tag warn", "ui.auth_quota_blocked"], unavailable = ["tag bad", "ui.unavailable"];
+  const cases = [
+    ["sign-in", true, { requires_sign_in: true, quota_blocked: false }, [signIn]], ["blocked", true, { quota_blocked: true }, [blocked]],
+    ["both", false, { requires_sign_in: true, quota_blocked: true }, [signIn, blocked]], ["generic", true, {}, [unavailable]],
+    ["ready", false, {}, []], ["loose", true, { requires_sign_in: "true", quota_blocked: 1 }, [unavailable]]
+  ];
+  const files = cases.map(([auth_index, unavailable]) => ({ auth_index, name: auth_index, category: "codex", unavailable, weight_editable: true }));
+  const credentials = cases.map(([auth_index, , flags]) => ({ auth_index, status_message: "dummy host error", ...flags }));
+  const { page, requests } = openPage(credentialHost(true, { body: { files: credentials } }), { files });
+  page.el = (tag, props, ...children) => ({ ...props, children });
+  page.metricTag = () => null;
+  const shown = await page.readAuthFiles(false);
+  const tags = shown.map((file) => page.authFileMeta(file).children.flat().filter(Boolean).map((tag) => [tag.class, tag.text]));
+  assert.deepEqual(plain(tags), cases.map(([, , , expected]) => expected));
+  assert.ok(!JSON.stringify(shown).includes("dummy host error"));
+
+  page.matchesStatus = () => true;
+  const search = (term) => {
+    page.filterValue = (_, filter) => (filter?.id === "auth-category" ? "" : term);
+    return plain(page.filteredAuthFiles(false).map((file) => file.name));
+  };
+  assert.deepEqual(search("AUTH_requires_sign_in"), ["sign-in", "both"]);
+  assert.deepEqual(search("auth_quota_blocked"), ["blocked", "both"]);
+  assert.deepEqual(search("ui.unavailable"), ["generic", "loose"]);
+  assert.ok(requests.every(({ method }) => method === "GET"));
+});
+
 test("the account view never reads management routes", async () => {
-  const respond = ({ path }) => ({ body: path.includes("/auth-files") ? { files: [] } : { providers: [] } });
+  const files = [{ auth_index: "one", name: "one.json", weight: 0 }, { auth_index: "two", name: "two.json" }];
+  const respond = ({ path }) => ({ body: path.includes("/auth-files") ? { files } : { providers: [] } });
   const { page, requests } = openPage(respond, { role: "account" });
   await page.readAIProviders(true);
-  await page.readAuthFiles(true);
+  assert.deepEqual(weightsOf(await page.readAuthFiles(true)), [0, null]);
   assert.ok(requests.length === 2 && requests.every(({ path }) => path.startsWith("/v0/resource/plugins/cpa-key-billing/")));
+  assert.equal(requests[1].path, "/v0/resource/plugins/cpa-key-billing/auth-files?from=a&to=b");
 });
