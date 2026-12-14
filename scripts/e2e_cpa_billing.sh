@@ -1679,6 +1679,8 @@ run_target() {
         .upstream_model == $upstream_model and
         .credential == $credential and
         (.execution.trace_id // "") != "" and
+        .execution.generate == true and
+        (.execution.selection_id | . == null or test("^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")) and
         .endpoint == $endpoint and .transport == "http" and
         .user_agent == $user_agent and .x_forwarded_for == $forwarded_for and
         .stream == $stream and
@@ -1807,6 +1809,7 @@ run_target() {
     ! jq -e --argjson expected "$expected_requests" '
       .total == $expected and (.entries | length) == $expected and
       all(.entries[]; .scope == "" and (has("auth_index") | not) and has("cost")) and
+      all(.entries[].execution // {}; (has("generate") or has("selection_id") or has("measurements")) | not) and
       any(.entries[]; has("executor_type")) and any(.entries[]; has("credential"))
     ' "$account_events_file" >/dev/null; then
     echo "CLIProxyAPI ${host_label} 的 API Key 自助查询范围或响应字段不正确。" >&2

@@ -1309,8 +1309,20 @@ ANTIGRAVITY_EVENT_SAMPLES = [
     event_sample(4, "antigravity · ai-lab@example.com", "antigravity", "gemini-4-argon", "AntigravityExecutor", "high", "auto", 8410, 2930, 120, (2048, 12288, 0, 640), (2, 0.2, 2, 12), auth_index="auth-demo-antigravity"),
 ]
 
+NON_GENERATING_EVENT_SAMPLES = [
+    {
+        **event_sample(0, "codex · dev-team@example.com", "codex", "gpt-5.6-sol", "CodexWebsocketsExecutor", "high", "auto", 640, 0, 0, (2048, 0, 0, 0), (4, 0.4, 5, 20), auth_index="auth-demo-codex-plus"),
+        "at": iso(NOW - timedelta(minutes=5)),
+        "endpoint": "/v1/responses", "transport": "websocket", "stream": True,
+        "execution": {"generate": False},
+    },
+]
+
 # ERRORS address events by position; add new samples at the end.
-EVENT_SAMPLES = SUCCESS_EVENT_SAMPLES * 2 + FAILURE_EVENT_SAMPLES + UNASSIGNED_EVENT_SAMPLES + ANTIGRAVITY_EVENT_SAMPLES
+EVENT_SAMPLES = SUCCESS_EVENT_SAMPLES * 2 + FAILURE_EVENT_SAMPLES + UNASSIGNED_EVENT_SAMPLES + ANTIGRAVITY_EVENT_SAMPLES + NON_GENERATING_EVENT_SAMPLES
+
+# Execution fields that only the administrator's event list reports.
+ADMIN_EXECUTION_FIELDS = {"generate", "selection_id", "measurements"}
 
 
 def make_request_events():
@@ -1336,14 +1348,26 @@ def make_request_events():
         },
         {"endpoint": "/v1/responses", "transport": "http"},
     ]
+    # The empty variant stands for events recorded before CPA reported these fields.
+    execution_variants = [
+        {"generate": True, "measurements": [
+            {"name": "demo:credits", "value": 0.25, "unit": "credits"}, {"name": "demo:seconds", "value": 0, "unit": "s"}]},
+        {"generate": True},
+        {"generate": True, "measurements": [{"name": "demo:credit-adjustment", "value": -1.5, "unit": "credits"}]},
+        {},
+    ]
     for index, sample in enumerate(EVENT_SAMPLES):
         key = {"scope": "", "preview": "", "label": ""} if sample["key_index"] is None else KEYS[sample["key_index"]]
+        execution = {**execution_variants[index % len(execution_variants)], **sample.get("execution", {})}
+        if execution:
+            execution["selection_id"] = f"00000000-0000-4000-8000-{index + 1:012d}"
         entries.append({
             "id": str(index + 1),
             "at": iso(NOW - timedelta(hours=index * 22, minutes=(index % 4) * 11)),
             "scope": key["scope"],
             "preview": key["preview"],
             "label": key["label"],
+            **request_variants[index % len(request_variants)],
             **{name: value for name, value in sample.items() if name != "key_index"},
             "execution": {
                 "request_id": f"dummy-execution-{index + 1}",
@@ -1352,8 +1376,8 @@ def make_request_events():
                 "parent_session_id": session_id if index % 2 else "",
                 "access_provider": "config-inline",
                 "is_native_key": True,
+                **execution,
             },
-            **request_variants[index % len(request_variants)],
         })
     return entries
 
@@ -1459,6 +1483,8 @@ def request_event_view(query, scope=""):
     if scope:
         page = [{key: value for key, value in entry.items()
                  if key not in {"scope", "auth_index", "preview", "label"}} for entry in page]
+        for entry in page:
+            entry["execution"] = {key: value for key, value in entry["execution"].items() if key not in ADMIN_EXECUTION_FIELDS}
     result = {"entries": page, "total": len(matched), "snapshot_id": str(snapshot), "status_counts": counts}
     if offset == 0:
         count_event_filters(filter_options, time_matched, query, scope)
@@ -1643,7 +1669,7 @@ PLUGIN_LOGS = [
 
 def seed_paginated_history():
     """Provide multiple real pages of synthetic history in the default preview."""
-    event_samples = list(REQUEST_EVENTS)
+    event_samples = sorted(REQUEST_EVENTS, key=lambda entry: entry["at"], reverse=True)
     error_samples = {entry["id"]: entry for entry in ERRORS}
     log_samples = list(PLUGIN_LOGS)
     REQUEST_EVENTS.clear()

@@ -71,6 +71,7 @@ func (a *App) listRequestEvents(req ManagementRequest, access viewAccess) Manage
 			if execution := view.Entries[i].Execution; execution != nil {
 				copy := *execution
 				copy.CredentialRef, copy.BaseURL = "", ""
+				copy.Generate, copy.SelectionID, copy.Measurements = nil, "", nil
 				view.Entries[i].Execution = &copy
 			}
 			view.Entries[i].Preview = ""

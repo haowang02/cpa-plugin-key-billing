@@ -15,6 +15,18 @@ type ExecutionMetadata struct {
 	BaseURL         string `json:"base_url,omitempty"`
 	AccessProvider  string `json:"access_provider,omitempty"`
 	IsNativeKey     *bool  `json:"is_native_key,omitempty"`
+
+	// Administrator-only: the account view omits the fields below.
+	Generate     *bool              `json:"generate,omitempty"`
+	SelectionID  string             `json:"selection_id,omitempty"`
+	Measurements []UsageMeasurement `json:"measurements,omitempty"`
+}
+
+// UsageMeasurement is a plugin executor's own metric, named "pluginID:metric"; it never affects cost or quota.
+type UsageMeasurement struct {
+	Name  string  `json:"name"`
+	Value float64 `json:"value"`
+	Unit  string  `json:"unit,omitempty"`
 }
 
 // UserAgent and XForwardedFor are client-reported and unverified by the host.

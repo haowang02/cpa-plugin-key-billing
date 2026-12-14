@@ -221,6 +221,10 @@ type UsageRecord struct {
 	Failed               bool          `json:"Failed"`
 	Failure              UsageFailure  `json:"Failure"`
 	Detail               UsageDetail   `json:"Detail"`
+
+	// Kept raw so that a malformed optional value cannot reject the whole record.
+	Generate    json.RawMessage `json:"Generate"`
+	SelectionID json.RawMessage `json:"SelectionID"`
 }
 
 type UsageFailure struct {
@@ -243,6 +247,9 @@ type UsageDetail struct {
 	CachedImageTokens     *int64 `json:"CachedImageTokens"`
 	CachedTextTokens      *int64 `json:"CachedTextTokens"`
 	ImageOutputTokens     *int64 `json:"ImageOutputTokens"`
+
+	// Kept raw like UsageRecord.Generate.
+	Measurements json.RawMessage `json:"measurements"`
 }
 
 type ManagementRegistrationResponse struct {

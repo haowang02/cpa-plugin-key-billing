@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
+	"unicode"
 
 	"cpa-key-billing/internal/billing"
 )
@@ -198,6 +201,10 @@ func unclassifiedUsage(detail UsageDetail) billing.TokenBreakdown {
 func usageSemantics(provider, executorType string) tokenSemantics {
 	normalizedProvider := strings.ToLower(strings.TrimSpace(provider))
 	normalizedExecutor := strings.ToLower(strings.TrimSpace(executorType))
+	if _, plugin := pluginExecutor(executorType); plugin {
+		// A plugin's name says nothing about its token protocol.
+		normalizedExecutor = ""
+	}
 	value := strings.TrimSpace(normalizedProvider + " " + normalizedExecutor)
 	if value == "" || value == "unknown" || value == "unknown unknown" {
 		return tokenSemanticsUnknown
@@ -384,6 +391,7 @@ func (record UsageRecord) executionMetadata() billing.ExecutionMetadata {
 		RequestID: strings.TrimSpace(record.RequestID), TraceID: strings.TrimSpace(record.TraceID),
 		SessionID: strings.TrimSpace(record.SessionID), ParentSessionID: strings.TrimSpace(record.ParentSessionID),
 		AccessProvider: strings.TrimSpace(record.AccessProvider), IsNativeKey: &record.IsNativeKey,
+		Generate: record.generate(), SelectionID: record.selectionID(), Measurements: record.measurements(),
 	}
 	if id := strings.TrimSpace(record.AuthID); id != "" {
 		metadata.CredentialRef = billing.CredentialFingerprint(id)
@@ -396,24 +404,177 @@ func (record UsageRecord) executionMetadata() billing.ExecutionMetadata {
 	return metadata
 }
 
-// The host reports the caller's own key for a credential without an account: an auth file then uses its title,
-// other credentials stay unnamed.
-func (a *App) usageAccount(record UsageRecord) string {
-	if account := strings.TrimSpace(record.Source); account != "" && account != strings.TrimSpace(record.APIKey) {
-		switch strings.ToLower(strings.TrimSpace(record.AuthType)) {
-		case "apikey":
-			return billing.PreviewKey(account)
-		case "oauth":
-			return account
+func (record UsageRecord) generate() *bool {
+	switch string(record.Generate) {
+	case "true", "false":
+		generate := string(record.Generate) == "true"
+		return &generate
+	}
+	return nil
+}
+
+var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
+
+func (record UsageRecord) selectionID() string {
+	if len(record.SelectionID) == 0 {
+		return ""
+	}
+	var id string
+	if json.Unmarshal(record.SelectionID, &id) != nil || !uuidPattern.MatchString(id) ||
+		newSecretFilter(record.APIKey, record.secretSource()).contains(id) {
+		return ""
+	}
+	return id
+}
+
+const (
+	maxMeasurements          = 32
+	maxMeasurementNamePart   = 128
+	maxMeasurementUnitLength = 64
+)
+
+// A repeated name keeps its last valid measurement.
+func (record UsageRecord) measurements() []billing.UsageMeasurement {
+	switch string(record.Detail.Measurements) {
+	case "", "null", "[]":
+		return nil
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(record.Detail.Measurements, &items) != nil {
+		return nil
+	}
+	secrets := newSecretFilter(record.APIKey, record.secretSource())
+	var measurements []billing.UsageMeasurement
+	for _, raw := range items {
+		var item struct {
+			Name  string   `json:"name"`
+			Value *float64 `json:"value"`
+			Unit  string   `json:"unit"`
 		}
+		if json.Unmarshal(raw, &item) != nil || item.Value == nil || !validMeasurementName(item.Name) ||
+			len(item.Unit) > maxMeasurementUnitLength || strings.ContainsFunc(item.Unit, unicode.IsControl) ||
+			secrets.exposedBy(item.Name) || secrets.exposedBy(item.Unit) {
+			continue
+		}
+		measurement := billing.UsageMeasurement{Name: item.Name, Value: *item.Value, Unit: item.Unit}
+		index := slices.IndexFunc(measurements, func(known billing.UsageMeasurement) bool { return known.Name == item.Name })
+		if index >= 0 {
+			measurements[index] = measurement
+		} else if len(measurements) < maxMeasurements {
+			measurements = append(measurements, measurement)
+		}
+	}
+	return measurements
+}
+
+var measurementPluginPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+func validMeasurementName(name string) bool {
+	plugin, metric, found := strings.Cut(name, ":")
+	return found && len(plugin) <= maxMeasurementNamePart && measurementPluginPattern.MatchString(plugin) &&
+		metric != "" && len(metric) <= maxMeasurementNamePart &&
+		!strings.HasPrefix(metric, ".") && !strings.HasSuffix(metric, ".") && !strings.Contains(metric, "..") &&
+		!strings.ContainsFunc(metric, func(r rune) bool { return r == ':' || unicode.IsSpace(r) || unicode.IsControl(r) })
+}
+
+// A short "sk-" token must fill the value, so that "sk-ops@example.com" and "acme-sk-prod" stay ordinary names.
+var obviousKeyPattern = regexp.MustCompile(`(?i:(?:^|:)sk-[\w-]+$)|(?:^|[^A-Za-z0-9])(?:(?i:sk-[\w-]{12}|bearer\s)|AIza[\w-]{20}|xai-[A-Za-z0-9]{20}|gh[opsur]_[A-Za-z0-9]{20}|github_pat_\w{20}|eyJ[\w-]{10,}\.)`)
+
+// Shorter secrets only match a whole value, so that they do not reject ordinary names.
+const minEmbeddedSecretLength = 6
+
+// secretFilter holds known secrets, lowercased.
+type secretFilter []string
+
+func newSecretFilter(secrets ...string) secretFilter {
+	var filter secretFilter
+	for _, secret := range secrets {
+		if secret = strings.ToLower(strings.TrimSpace(secret)); secret != "" {
+			filter = append(filter, secret)
+		}
+	}
+	return filter
+}
+
+func (f secretFilter) contains(text string) bool {
+	text = strings.ToLower(text)
+	for _, secret := range f {
+		if len(secret) >= minEmbeddedSecretLength {
+			if strings.Contains(text, secret) {
+				return true
+			}
+		} else if text == secret || strings.HasPrefix(text, secret+":") || strings.HasSuffix(text, ":"+secret) {
+			return true
+		}
+	}
+	return false
+}
+
+// exposedBy also recognizes keys the record does not name.
+func (f secretFilter) exposedBy(text string) bool {
+	return text != "" && (f.contains(text) || obviousKeyPattern.MatchString(text))
+}
+
+// secretSource returns Source unless it is an email or names the provider or plugin itself.
+func (record UsageRecord) secretSource() string {
+	source := strings.TrimSpace(record.Source)
+	if isAPIKeyType(record.AuthType) {
+		return source
+	}
+	plugin, _ := pluginExecutor(record.ExecutorType)
+	if accountEmailPattern.MatchString(source) || strings.EqualFold(source, strings.TrimSpace(record.Provider)) ||
+		strings.EqualFold(source, plugin) {
+		return ""
+	}
+	return source
+}
+
+func pluginExecutor(executorType string) (string, bool) {
+	return strings.CutPrefix(strings.ToLower(strings.TrimSpace(executorType)), "plugin:")
+}
+
+func isAPIKeyType(authType string) bool {
+	switch strings.ToLower(strings.TrimSpace(authType)) {
+	case "apikey", "api_key", "api-key":
+		return true
+	}
+	return false
+}
+
+var accountEmailPattern = regexp.MustCompile(`^[\p{L}\p{N}._%+\-]+@[\p{L}\p{N}\-]+(?:\.[\p{L}\p{N}\-]+)+$`)
+
+// The host reports the caller's own key for a credential without an account: an auth file then uses its title,
+// other credentials stay unnamed. Plugin executors report their own Source, trusted only as an email.
+func (a *App) usageAccount(record UsageRecord) string {
+	account := strings.TrimSpace(record.Source)
+	if isAPIKeyType(record.AuthType) {
+		if account == strings.TrimSpace(record.APIKey) {
+			return ""
+		}
+		return billing.PreviewKey(account)
+	}
+	callerKey := newSecretFilter(record.APIKey)
+	oauth := strings.EqualFold(strings.TrimSpace(record.AuthType), "oauth")
+	_, plugin := pluginExecutor(record.ExecutorType)
+	if oauth && account != "" && (!plugin || accountEmailPattern.MatchString(account)) && !callerKey.exposedBy(account) {
+		return account
+	}
+	if plugin {
+		return ""
 	}
 	index := strings.TrimSpace(record.AuthIndex)
 	if index == "" {
 		return ""
 	}
 	file, err := a.hostAuthRuntime(index)
-	if err != nil || credentialSource(file) != billing.CredentialSourceAuthFiles {
+	if err != nil || credentialSource(file) != billing.CredentialSourceAuthFiles || isAPIKeyType(file.AccountType) {
 		return ""
 	}
-	return authFileTitle(file)
+	title := authFileTitle(file)
+	// Source may repeat the project ID, which the host confirms here.
+	if callerKey.exposedBy(title) ||
+		title != cleanText(file.ProjectID) && newSecretFilter(record.secretSource()).contains(title) {
+		return ""
+	}
+	return title
 }

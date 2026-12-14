@@ -2,8 +2,12 @@ package plugin
 
 import (
 	"encoding/json"
+	"net/http"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"cpa-key-billing/internal/billing"
 )
@@ -17,6 +21,18 @@ func TestUsageBreakdownMatchesCurrentHostSemantics(t *testing.T) {
 		{
 			name: "openai subset",
 			record: UsageRecord{Provider: "codex", ExecutorType: "CodexExecutor", Detail: UsageDetail{
+				InputTokens: 1000, OutputTokens: 500, ReasoningTokens: 200,
+				CacheReadTokens: 400, CacheCreationTokens: 100, TotalTokens: 1500,
+			}},
+			want: billing.TokenBreakdown{
+				Quality: billing.TokenAccountingComplete, TotalTokens: 1500,
+				Input:  billing.TokenInputBreakdown{TotalTokens: 1000, UncachedTokens: 500, CacheReadTokens: 400, CacheWriteTokens: 100},
+				Output: billing.TokenOutputBreakdown{TotalTokens: 500, NonReasoningTokens: 300, ReasoningTokens: 200},
+			},
+		},
+		{
+			name: "plugin executor name does not override the provider",
+			record: UsageRecord{Provider: "openai", ExecutorType: "plugin:claude-tools", Detail: UsageDetail{
 				InputTokens: 1000, OutputTokens: 500, ReasoningTokens: 200,
 				CacheReadTokens: 400, CacheCreationTokens: 100, TotalTokens: 1500,
 			}},
@@ -123,6 +139,14 @@ func TestUsageBreakdownHandlesUnknownOrContradictoryRecords(t *testing.T) {
 	if ambiguous.Quality != billing.TokenAccountingUnclassified || ambiguous.Billable() {
 		t.Fatalf("ambiguous breakdown = %+v", ambiguous)
 	}
+	for _, executor := range []string{"plugin:claude-tools", "plugin:openai-tools", "plugin:gemini-tools"} {
+		named := usageBreakdown(UsageRecord{Provider: "future-provider", ExecutorType: executor, Detail: UsageDetail{
+			InputTokens: 100, OutputTokens: 20, ReasoningTokens: 5,
+		}})
+		if named != ambiguous {
+			t.Fatalf("%s breakdown = %+v, want %+v", executor, named, ambiguous)
+		}
+	}
 	unknownRemainder := usageBreakdown(UsageRecord{Provider: "future-provider", Detail: UsageDetail{
 		InputTokens: 100, OutputTokens: 20, TotalTokens: 125,
 	}})
@@ -194,6 +218,11 @@ func TestUsageSemanticsCoverBuiltinExecutors(t *testing.T) {
 		{"aistudio", "AIStudioExecutor", tokenSemanticsSeparateReasoning},
 		{"antigravity", "AntigravityExecutor", tokenSemanticsSeparateReasoning},
 		{"custom", "OpenAICompatExecutor", tokenSemanticsSubset},
+		{"openai", "plugin:claude-tools", tokenSemanticsSubset},
+		{"claude", " Plugin:openai-tools ", tokenSemanticsIndependent},
+		{"custom", "plugin:claude-tools", tokenSemanticsUnknown},
+		{"unknown", "plugin:codex", tokenSemanticsUnknown},
+		{"", "plugin:gemini", tokenSemanticsUnknown},
 	}
 	for _, test := range tests {
 		if got := usageSemantics(test.provider, test.executor); got != test.want {
@@ -236,6 +265,256 @@ func TestUsageBreakdownMatchesCurrentHostForAuxiliaryOnlyRecords(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			if got := usageBreakdown(test.record); got != test.want {
 				t.Fatalf("breakdown = %+v, want %+v", got, test.want)
+			}
+		})
+	}
+}
+
+const testSelectionID = "0f8fad5b-d9cb-469f-a165-70867728950e"
+
+func publishRawUsage(t *testing.T, app *App, record string) {
+	t.Helper()
+	raw, err := app.HandleMethod(MethodUsageHandle, []byte(record))
+	if err != nil {
+		t.Fatalf("usage.handle error = %v", err)
+	}
+	decodeResult(t, raw, nil)
+}
+
+func TestUsageHandlePersistsExecutorMetadataForAdministrators(t *testing.T) {
+	const tokens = `"InputTokens":1000,"OutputTokens":500,"TotalTokens":1500`
+	for _, test := range []struct {
+		name, outcome, tokens string
+	}{
+		{"success", `"Failed":false`, tokens},
+		{"failure", `"Failed":true,"Failure":{"StatusCode":502,"Body":"dummy failure"}`, tokens},
+		{"zero tokens", `"Failed":false`, `"TotalTokens":0`},
+		{"zero token failure", `"Failed":true,"Failure":{"StatusCode":502,"Body":"dummy failure"}`, `"TotalTokens":0`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// The same record is billed identically with, without and with malformed optional fields.
+			handle := func(fields, measurements string) (*App, string, billing.RequestEventRow, []billing.QuotaBalance) {
+				app, statePath := newAppWithPriceAndState(t, true)
+				if _, err := app.store.SyncKeys([]string{testAPIKey}, false); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := app.store.CreatePlanWithBindings(billing.Plan{
+					ID: "p", Name: "Plan", Windows: []billing.QuotaWindow{{Name: "Daily", Amount: 10, TokenLimit: 10000, RequestLimit: 10, PeriodSeconds: 86400}},
+				}, []string{flowScope()}); err != nil {
+					t.Fatal(err)
+				}
+				publishRawUsage(t, app, `{"Provider":"openai","ExecutorType":"plugin:test","Model":"gpt-5.5","Alias":"gpt-5.5",
+					"APIKey":"`+testAPIKey+`","RequestedAt":"`+app.store.Now().Format(time.RFC3339Nano)+`","TTFT":250000000,`+
+					fields+test.outcome+`,"Detail":{`+measurements+test.tokens+`}}`)
+				entries := requestEventEntries(t, app)
+				if len(entries) != 1 {
+					t.Fatalf("entries = %+v", entries)
+				}
+				keys := app.store.KeyViews()
+				if len(keys) != 1 || len(keys[0].Windows) != 1 {
+					t.Fatalf("keys = %+v", keys)
+				}
+				return app, statePath, entries[0], keys[0].Windows[0].Dimensions
+			}
+
+			_, _, legacy, legacyQuota := handle("", "")
+			if legacy.Execution == nil || legacy.Execution.Generate != nil || legacy.Execution.SelectionID != "" || legacy.Execution.Measurements != nil {
+				t.Fatalf("legacy execution = %+v", legacy.Execution)
+			}
+			if raw := string(mustMarshal(t, legacy)); strings.Contains(raw, `"generate"`) || strings.Contains(raw, `"selection_id"`) || strings.Contains(raw, `"measurements"`) {
+				t.Fatalf("legacy event reports absent fields: %s", raw)
+			}
+
+			_, _, malformed, malformedQuota := handle(`"Generate":"yes","SelectionID":7,`, `"measurements":{"name":"test:credits"},`)
+			if malformed.Execution.Generate != nil || malformed.Execution.SelectionID != "" || malformed.Execution.Measurements != nil {
+				t.Fatalf("malformed execution = %+v", malformed.Execution)
+			}
+
+			app, statePath, entry, quota := handle(`"Generate":false,"SelectionID":"`+testSelectionID+`",`,
+				`"measurements":[{"name":"test:credits","value":1.25,"unit":"credits"}],`)
+			for _, other := range []struct {
+				row   billing.RequestEventRow
+				quota []billing.QuotaBalance
+			}{{legacy, legacyQuota}, {malformed, malformedQuota}} {
+				if !reflect.DeepEqual(quota, other.quota) || !reflect.DeepEqual(entry.Cost, other.row.Cost) || entry.AccountingQuality != other.row.AccountingQuality ||
+					entry.TTFTMS != 250 || other.row.TTFTMS != 250 || entry.Failed != other.row.Failed {
+					t.Fatalf("optional fields changed billing: %+v, want %+v", entry, other.row)
+				}
+			}
+
+			account := callAccount(t, app, routeEvents, testAPIKey, nil)
+			var accountView billing.RequestEventView
+			if err := json.Unmarshal(account.Body, &accountView); err != nil || len(accountView.Entries) != 1 || accountView.Entries[0].Execution == nil {
+				t.Fatalf("account events = %s, err = %v", account.Body, err)
+			}
+			for _, private := range []string{`"generate"`, `"selection_id"`, `"measurements"`, testSelectionID, "test:credits"} {
+				if strings.Contains(string(account.Body), private) {
+					t.Fatalf("account events expose %s: %s", private, account.Body)
+				}
+			}
+
+			app.Shutdown()
+			reopened := newTestApp(t)
+			t.Cleanup(reopened.Shutdown)
+			raw, err := reopened.HandleMethod(MethodPluginRegister, mustMarshal(t, LifecycleRequest{
+				ConfigYAML: []byte("enabled: true\nstate_file: \"" + statePath + "\"\n"),
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			decodeResult(t, raw, nil)
+			var view billing.RequestEventView
+			callOK(t, reopened, http.MethodGet, routeEvents, nil, nil, http.StatusOK, &view)
+			if len(view.Entries) != 1 || view.Entries[0].Execution == nil {
+				t.Fatalf("administrator events = %+v", view)
+			}
+			execution := view.Entries[0].Execution
+			if execution.Generate == nil || *execution.Generate || execution.SelectionID != testSelectionID ||
+				!reflect.DeepEqual(execution.Measurements, []billing.UsageMeasurement{{Name: "test:credits", Value: 1.25, Unit: "credits"}}) {
+				t.Fatalf("persisted execution = %+v", execution)
+			}
+		})
+	}
+}
+
+func TestUsageMeasurementsKeepOnlyValidItems(t *testing.T) {
+	long := strings.Repeat("a", 128)
+	for _, test := range []struct {
+		name, json string
+		want       []billing.UsageMeasurement
+	}{
+		{"absent", ``, nil},
+		{"null", `null`, nil},
+		{"empty", `[]`, nil},
+		{"not an array", `"test:credits"`, nil},
+		{"finite values", `[{"name":"test:zero","value":0},{"name":"test:negative","value":-2.5,"unit":""},{"name":"test:big","value":1e300,"unit":null}]`,
+			[]billing.UsageMeasurement{{Name: "test:zero"}, {Name: "test:negative", Value: -2.5}, {Name: "test:big", Value: 1e300}}},
+		{"invalid values", `[{"name":"test:a"},{"name":"test:b","value":null},{"name":"test:c","value":"1"},{"name":"test:d","value":1e999},{"name":"test:e","value":true},null,7,
+			{"name":"test:ok","value":1}]`, []billing.UsageMeasurement{{Name: "test:ok", Value: 1}}},
+		{"last valid duplicate", `[{"name":"test:a","value":1,"unit":"x"},{"name":"test:b","value":2},{"name":"test:a","value":3,"unit":"y"},{"name":"test:a","value":null}]`,
+			[]billing.UsageMeasurement{{Name: "test:a", Value: 3, Unit: "y"}, {Name: "test:b", Value: 2}}},
+		{"names", `[{"name":"credits","value":1},{"name":":credits","value":1},{"name":"test:","value":1},{"name":"-test:a","value":1},{"name":"té:a","value":1},
+			{"name":"test:a:b","value":1},{"name":"test:a b","value":1},{"name":"test:a\u0007","value":1},{"name":"test:.a","value":1},{"name":"test:a.","value":1},
+			{"name":"test:a..b","value":1},{"name":"` + long + `a:a","value":1},{"name":"test:` + long + `a","value":1},
+			{"name":"t.e_s-t:积分.已用","value":1},{"name":"` + long + `:` + long + `","value":2}]`,
+			[]billing.UsageMeasurement{{Name: "t.e_s-t:积分.已用", Value: 1}, {Name: long + ":" + long, Value: 2}}},
+		{"units", `[{"name":"test:a","value":1,"unit":"` + long[:65] + `"},{"name":"test:b","value":1,"unit":"a\nb"},{"name":"test:c","value":1,"unit":3},
+			{"name":"test:d","value":1,"unit":"` + long[:64] + `"}]`, []billing.UsageMeasurement{{Name: "test:d", Value: 1, Unit: long[:64]}}},
+		{"secrets", `[{"name":"test:` + testAPIKey + `","value":1},{"name":"test:a","value":1,"unit":"` + testAPIKey + `"},
+			{"name":"test:used-opaque-upstream-secret","value":1},{"name":"test:b","value":1,"unit":"OPAQUE-upstream-secret"},
+			{"name":"test:sk-other","value":1},{"name":"test:c","value":1,"unit":"Bearer abc"},
+			{"name":"test:task-credits","value":1,"unit":"disk-tokens"}]`,
+			[]billing.UsageMeasurement{{Name: "test:task-credits", Value: 1, Unit: "disk-tokens"}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			record := UsageRecord{APIKey: testAPIKey, AuthType: "api_key", Source: "opaque-upstream-secret",
+				Detail: UsageDetail{Measurements: json.RawMessage(test.json)}}
+			if got := record.measurements(); !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("measurements = %+v, want %+v", got, test.want)
+			}
+		})
+	}
+
+	var items []map[string]any
+	for i := range 40 {
+		items = append(items, map[string]any{"name": "test:m" + strconv.Itoa(i), "value": i})
+	}
+	record := UsageRecord{Detail: UsageDetail{Measurements: mustJSONRaw(t, items)}}
+	if got := record.measurements(); len(got) != 32 || got[31].Name != "test:m31" {
+		t.Fatalf("measurement count = %d", len(got))
+	}
+	// A source naming the plugin itself is not a secret.
+	record = UsageRecord{ExecutorType: "plugin:sample-plugin", AuthType: "oauth", Source: "sample-plugin",
+		Detail: UsageDetail{Measurements: json.RawMessage(`[{"name":"sample-plugin:credits","value":1}]`)}}
+	if got := record.measurements(); len(got) != 1 {
+		t.Fatalf("plugin measurements = %+v", got)
+	}
+}
+
+func TestUsageSelectionIDAcceptsOnlyUUIDs(t *testing.T) {
+	for _, test := range []struct{ raw, apiKey, want string }{
+		{`"` + testSelectionID + `"`, testAPIKey, testSelectionID},
+		{`"` + strings.ToUpper(testSelectionID) + `"`, testAPIKey, strings.ToUpper(testSelectionID)},
+		{`"` + testSelectionID + `"`, testSelectionID, ""},
+		{`"` + strings.ReplaceAll(testSelectionID, "-", "") + `"`, testAPIKey, ""},
+		{`"{` + testSelectionID + `}"`, testAPIKey, ""},
+		{`"` + testSelectionID + `\n"`, testAPIKey, ""},
+		{`"sk-dummy-selection"`, testAPIKey, ""},
+		{`null`, testAPIKey, ""},
+		{`{}`, testAPIKey, ""},
+		{``, testAPIKey, ""},
+	} {
+		record := UsageRecord{APIKey: test.apiKey, SelectionID: json.RawMessage(test.raw)}
+		if got := record.selectionID(); got != test.want {
+			t.Errorf("selection ID from %s = %q, want %q", test.raw, got, test.want)
+		}
+	}
+}
+
+func TestUsageAccountNeverStoresUntrustedSources(t *testing.T) {
+	app := newTestApp(t)
+	app.SetHostCaller(authFileHost(`[
+		{"auth_index":"file","name":"codex-team.json","path":"/auths/codex-team.json"},
+		{"auth_index":"api-key-file","name":"private-title.json","path":"/auths/private-title.json","account_type":"api_key"},
+		{"auth_index":"source-file","name":"opaque-upstream-secret.json","path":"/auths/opaque-upstream-secret.json"},
+		{"auth_index":"project-file","name":"vertex.json","path":"/auths/vertex.json","project_id":"project-one"},
+		{"auth_index":"key-project","name":"vertex.json","path":"/auths/vertex.json","project_id":"sk-disguised"},
+		{"auth_index":"caller-project","name":"vertex.json","path":"/auths/vertex.json","project_id":"project-opaque-caller-key"}
+	]`))
+	const secret = "opaque-upstream-secret"
+	const callerKey = "opaque-caller-key"
+	for _, test := range []struct {
+		name, authType, executor, source, index, want string
+	}{
+		{"caller key as account", "oauth", "CodexExecutor", callerKey, "file", "codex-team"},
+		{"caller key inside an account", "oauth", "CodexExecutor", "team " + callerKey, "file", "codex-team"},
+		{"caller key inside a project", "oauth", "GeminiExecutor", "", "caller-project", ""},
+		{"caller key inside an unknown type's project", "", "GeminiExecutor", "project-" + callerKey, "caller-project", ""},
+		{"caller key inside a plugin email", "oauth", "plugin:test", callerKey + "@example.com", "file", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			record := UsageRecord{APIKey: callerKey, AuthType: test.authType, ExecutorType: test.executor, Source: test.source, AuthIndex: test.index}
+			if got := app.usageAccount(record); got != test.want {
+				t.Fatalf("account = %q, want %q", got, test.want)
+			}
+		})
+	}
+	for _, test := range []struct {
+		name, authType, executor, source, index, want string
+	}{
+		{"apikey", "apikey", "CodexExecutor", secret, "file", "opaque…cret"},
+		{"api_key", "api_key", "CodexExecutor", secret, "file", "opaque…cret"},
+		{"api-key", " API-Key ", "CodexExecutor", secret, "file", "opaque…cret"},
+		{"plugin api key", "api_key", "plugin:test", secret, "file", "opaque…cret"},
+		{"API key without a source", "api_key", "plugin:test", "", "file", ""},
+		{"API key reporting the caller's key", "api_key", "plugin:test", testAPIKey, "file", ""},
+		{"built-in email", "oauth", "CodexExecutor", "user@example.com", "file", "user@example.com"},
+		{"built-in account name", "oauth", "GeminiExecutor", "project-one", "file", "project-one"},
+		{"built-in without an account", "oauth", "CodexExecutor", testAPIKey, "file", "codex-team"},
+		{"built-in account holding a key", "oauth", "CodexExecutor", "sk-disguised", "file", "codex-team"},
+		{"built-in account embedding a key", "oauth", "CodexExecutor", "team sk-disguised-upstream-key", "file", "codex-team"},
+		{"built-in account and project holding a key", "oauth", "GeminiExecutor", "sk-disguised", "key-project", ""},
+		{"unknown type with a key as project", "", "GeminiVertexExecutor", "", "key-project", ""},
+		{"built-in email with a key-like prefix", "oauth", "CodexExecutor", "sk-ops@example.com", "file", "sk-ops@example.com"},
+		{"built-in project with a key-like part", "oauth", "GeminiExecutor", "acme-sk-prod", "file", "acme-sk-prod"},
+		{"built-in project file", "oauth", "GeminiExecutor", "", "project-file", "project-one"},
+		{"built-in API key file", "oauth", "CodexExecutor", "", "api-key-file", ""},
+		{"plugin email", "oauth", "plugin:test", "user@example.com", "file", "user@example.com"},
+		{"plugin text", "oauth", "plugin:test", secret, "file", ""},
+		{"plugin display address", "oauth", "plugin:test", "Key <user@example.com>", "file", ""},
+		{"plugin email holding a key", "oauth", "plugin:test", testAPIKey + "@example.com", "file", ""},
+		{"plugin without a source", "oauth", "Plugin:Test", "", "api-key-file", ""},
+		{"unknown type", "session", "CodexExecutor", secret, "missing", ""},
+		{"unknown type with a file", "session", "CodexExecutor", secret, "file", "codex-team"},
+		{"unknown type with an API key file", "session", "CodexExecutor", secret, "api-key-file", ""},
+		{"unknown type with the source as title", "", "CodexExecutor", secret, "source-file", ""},
+		{"unknown type with a confirmed project", "", "GeminiVertexExecutor", "project-one", "project-file", "project-one"},
+		{"unknown plugin type", "session", "plugin:test", "user@example.com", "file", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			record := UsageRecord{APIKey: testAPIKey, AuthType: test.authType, ExecutorType: test.executor, Source: test.source, AuthIndex: test.index}
+			if got := app.usageAccount(record); got != test.want {
+				t.Fatalf("account = %q, want %q", got, test.want)
 			}
 		})
 	}

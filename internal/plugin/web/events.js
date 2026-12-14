@@ -43,10 +43,15 @@ const EVENT_CSV_COLUMNS = {
     "currency",
     "cost",
     "user_agent",
-    "x_forwarded_for"
+    "x_forwarded_for",
+    "generate",
+    "selection_id",
+    "measurements"
   ],
   errors: ["at", "preview", "label", "billing_model", "upstream_model", "credential", "status_code", "error_type", "body"]
 };
+
+const ADMIN_EVENT_CSV_COLUMNS = ["preview", "label", "base_url", "credential_ref", "generate", "selection_id", "measurements"];
 
 const API_KEY_FILTER = {
   id: "api-key",
@@ -143,19 +148,19 @@ function csvCell(value) {
 }
 
 function eventCSV(entries, kind, account) {
-  const columns = EVENT_CSV_COLUMNS[kind].filter(
-    (column) => !account || !["preview", "label", "base_url", "credential_ref"].includes(column)
-  );
+  const columns = EVENT_CSV_COLUMNS[kind].filter((column) => !account || !ADMIN_EVENT_CSV_COLUMNS.includes(column));
   const lines = [columns.map(csvCell).join(",")];
   for (const record of entries) {
     const entry = account ? record : keyDirectory.resolve(record);
     const measured = entry.accounting_quality === "complete";
+    const measurements = account ? null : entry.execution?.measurements;
     const row =
       kind === "events"
         ? {
             ...entry,
             ...entry.cost,
             ...entry.execution,
+            measurements: measurements?.length ? JSON.stringify(measurements) : null,
             multiplier: entry.cost.multiplier || 1,
             cost: entry.cost.total,
             input_tokens: requestInputTokens(entry.cost),

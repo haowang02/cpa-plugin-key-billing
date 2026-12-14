@@ -53,12 +53,13 @@ const REQUEST_EVENT_COLUMNS = [
     id: "request",
     label: m("ui.request"),
     class: "small",
-    cell: ({ entry }) => [
-      el("div", {
-        class: "request-event-cell-line mono",
-        text:
-          entry.transport === "websocket" ? "WS" : entry.transport === "http" && entry.stream != null ? entry.stream ? "SSE" : "HTTP" : "—"
-      }),
+    cell: ({ entry, account }) => [
+      el(
+        "div",
+        { class: "request-event-cell-line mono" },
+        entry.transport === "websocket" ? "WS" : entry.transport === "http" && entry.stream != null ? (entry.stream ? "SSE" : "HTTP") : "—",
+        !account && entry.execution?.generate === false && nonGeneratingTag()
+      ),
       el("div", { class: "request-event-detail muted mono", text: entry.endpoint || "—" })
     ]
   },
@@ -115,7 +116,25 @@ const REQUEST_EVENT_COLUMNS = [
     cell: ({ entry }) => requestEventQuota(entry.quota_weekly)
   },
   { id: "cost", label: m("ui.cost"), class: "num", cell: requestEventCost },
+  {
+    id: "upstream_measurements",
+    label: m("ui.upstream_measurements"),
+    class: "small",
+    admin: true,
+    defaultVisible: false,
+    hasData: (entry) => entry.execution?.measurements?.length > 0,
+    cell: requestEventMeasurements
+  },
   { id: "session_id", label: m("ui.session_id"), class: "small", cell: requestEventSession },
+  {
+    id: "selection_id",
+    label: m("ui.selection_id"),
+    class: "small",
+    admin: true,
+    defaultVisible: false,
+    hasData: (entry) => Boolean(entry.execution?.selection_id),
+    cell: requestEventSelection
+  },
   {
     id: "user_agent",
     label: "User-Agent",
@@ -182,6 +201,7 @@ function renderRequestEvents(account = false) {
       const measured = entry.accounting_quality === "complete";
       const row = {
         entry,
+        account,
         cost: entry.cost,
         measured,
         hasCacheWrite,
@@ -245,6 +265,44 @@ function requestEventSession({ entry }) {
         identity(parentSessionID)
       )
   ];
+}
+
+function nonGeneratingTag() {
+  const content = () => [el("div", { class: "hover-tooltip-body", text: m("ui.non_generating_hint") })];
+  return el("span", { class: "tag plain", text: m("ui.non_generating"), ...hoverTooltipProps(content) });
+}
+
+function requestEventMeasurements({ entry }) {
+  const measurements = entry.execution?.measurements || [];
+  if (!measurements.length) return "—";
+  const quantity = ({ value, unit }) => [String(value), unit].filter(Boolean).join(" ");
+  const content = () => [
+    el("div", { class: "hover-tooltip-heading", text: m("ui.upstream_measurements_hint") }),
+    el("pre", { class: "hover-tooltip-body mono", text: measurements.map((item) => item.name + ": " + quantity(item)).join("\n") })
+  ];
+  const [first, ...rest] = measurements;
+  return el(
+    "div",
+    hoverTooltipProps(content),
+    el("div", { class: "request-event-detail mono", text: quantity(first) }),
+    el(
+      "div",
+      { class: "request-event-cell-line muted" },
+      el("span", { class: "request-event-detail", text: first.name }),
+      rest.length > 0 && el("span", { text: "+" + rest.length })
+    )
+  );
+}
+
+function requestEventSelection({ entry }) {
+  const selectionID = entry.execution?.selection_id;
+  if (!selectionID) return "—";
+  return el(
+    "div",
+    { class: "request-event-cell-line" },
+    el("span", { class: "request-event-detail mono", "data-tip": selectionID, "data-tip-overflow": "" }, selectionID),
+    copyButton(m("ui.copy_selection_id"), () => selectionID)
+  );
 }
 
 function failureTag(entry) {
