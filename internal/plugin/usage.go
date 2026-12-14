@@ -63,6 +63,7 @@ const (
 	tokenSemanticsSubset
 	tokenSemanticsIndependent
 	tokenSemanticsSeparateReasoning
+	tokenSemanticsCopilot
 )
 
 func usageHasTokens(detail UsageDetail) bool {
@@ -168,6 +169,8 @@ func semanticBreakdown(detail UsageDetail, semantics tokenSemantics) billing.Tok
 		return providerIndependentBreakdown(input, cacheRead, cacheWrite, output, reasoning, total)
 	case tokenSemanticsSeparateReasoning:
 		return separateReasoningBreakdown(input, cacheRead, cacheWrite, output, reasoning, total)
+	case tokenSemanticsCopilot:
+		return copilotBreakdown(detail)
 	}
 	// Host breakdowns leave the raw child buckets of an absent parent unclassified; without presence bits, a
 	// non-zero child of a zero parent is the equivalent signal.
@@ -179,6 +182,31 @@ func semanticBreakdown(detail UsageDetail, semantics tokenSemantics) billing.Tok
 		reasoning = 0
 	}
 	return subsetBreakdown(input, cacheRead, cacheWrite, output, reasoning, total)
+}
+
+// Copilot reports either OpenAI usage, whose input includes the cache, or Claude usage, whose input excludes it.
+// Output includes reasoning in both, and the counts must rule one of them out unless they agree.
+func copilotBreakdown(detail UsageDetail) billing.TokenBreakdown {
+	input, output, reasoning := detail.InputTokens, detail.OutputTokens, detail.ReasoningTokens
+	cacheRead, cacheWrite, total := detail.CacheReadTokens, detail.CacheCreationTokens, detail.TotalTokens
+	cache, okCache := checkedTokenSum(cacheRead, cacheWrite)
+	// Without a total, a cache beside a zero input may be a fully cached Claude prompt or a missing OpenAI input.
+	// Aggregate cache exceeding the read/write breakdown leaves cached pricing unresolved.
+	if !okCache || input < 0 || output < 0 || reasoning < 0 || detail.CachedTokens < 0 || total < 0 ||
+		reasoning > output || detail.CachedTokens > cache || input == 0 && total == 0 && cache > 0 {
+		return unclassifiedUsage(detail)
+	}
+	subset := subsetBreakdown(input, cacheRead, cacheWrite, output, reasoning, total)
+	independent := independentBreakdown(input, cacheRead, cacheWrite, output-reasoning, reasoning, total)
+	subsetComplete := subset.Quality == billing.TokenAccountingComplete
+	independentComplete := independent.Quality == billing.TokenAccountingComplete
+	switch {
+	case subsetComplete && (!independentComplete || subset == independent):
+		return subset
+	case independentComplete && !subsetComplete:
+		return independent
+	}
+	return unclassifiedUsage(detail)
 }
 
 // Keeps the reported total, or the sum of the known parts when none was reported.
@@ -216,8 +244,18 @@ func usageSemantics(provider, executorType string) tokenSemantics {
 	switch normalizedExecutor {
 	case "metaexecutor": // ParseCodexUsage: reasoning and cache are subsets.
 		return tokenSemanticsSubset
-	case "devinexecutor": // ParseInteractionsUsage: reasoning is separate.
+	case "devinexecutor", "googleultraexecutor": // ParseInteractionsUsage: reasoning is separate.
 		return tokenSemanticsSeparateReasoning
+	case "copilotexecutor":
+		return tokenSemanticsCopilot
+	}
+	if strings.TrimSpace(executorType) == "" {
+		switch normalizedProvider {
+		case "google-ultra":
+			return tokenSemanticsSeparateReasoning
+		case "copilot":
+			return tokenSemanticsCopilot
+		}
 	}
 	if strings.Contains(value, "claude") || strings.Contains(value, "anthropic") {
 		return tokenSemanticsIndependent

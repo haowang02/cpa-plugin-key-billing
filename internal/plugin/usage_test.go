@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -223,11 +224,172 @@ func TestUsageSemanticsCoverBuiltinExecutors(t *testing.T) {
 		{"custom", "plugin:claude-tools", tokenSemanticsUnknown},
 		{"unknown", "plugin:codex", tokenSemanticsUnknown},
 		{"", "plugin:gemini", tokenSemanticsUnknown},
+		{"devin", "DevinExecutor", tokenSemanticsSeparateReasoning},
+		{"google-ultra", "GoogleUltraExecutor", tokenSemanticsSeparateReasoning},
+		{"google-ultra", "", tokenSemanticsSeparateReasoning},
+		{"google-ultra", "plugin:google-ultra", tokenSemanticsUnknown},
+		{"custom", "plugin:GoogleUltraExecutor", tokenSemanticsUnknown},
+		{"copilot", "CopilotExecutor", tokenSemanticsCopilot},
+		{"copilot", "", tokenSemanticsCopilot},
+		{"copilot", "plugin:copilot", tokenSemanticsUnknown},
+		{"custom", "plugin:CopilotExecutor", tokenSemanticsUnknown},
+		{"copilot", "OpenAICompatExecutor", tokenSemanticsSubset},
 	}
 	for _, test := range tests {
 		if got := usageSemantics(test.provider, test.executor); got != test.want {
 			t.Errorf("%s/%s semantics = %d, want %d", test.provider, test.executor, got, test.want)
 		}
+	}
+}
+
+func TestUsageBreakdownClassifiesGoogleUltraAndCopilot(t *testing.T) {
+	count := func(value int64) *int64 { return &value }
+	complete := func(uncached, cacheRead, cacheWrite, output, reasoning int64) billing.TokenBreakdown {
+		return completeBreakdown(uncached, cacheRead, cacheWrite, output, reasoning, uncached+cacheRead+cacheWrite+output+reasoning)
+	}
+	withTTL := complete(10, 1000, 300, 50, 0)
+	withTTL.Detail = billing.TokenDetail{CacheWrite5mTokens: count(100), CacheWrite1hTokens: count(200)}
+	price := billing.Price{InputPer1M: 3, OutputPer1M: 15, CacheReadPer1M: 0.3, CacheWritePer1M: 3.75}
+
+	for _, test := range []struct {
+		name               string
+		provider, executor string
+		detail             UsageDetail
+		want               billing.TokenBreakdown
+		microCost          float64
+	}{
+		{"google ultra reasoning without output", "google-ultra", "GoogleUltraExecutor",
+			UsageDetail{InputTokens: 200, ReasoningTokens: 500, TotalTokens: 700},
+			complete(200, 0, 0, 0, 500), 8100},
+		{"google ultra cache without an executor", "google-ultra", "",
+			UsageDetail{InputTokens: 200, CacheReadTokens: 80, OutputTokens: 10, ReasoningTokens: 5, TotalTokens: 215},
+			complete(120, 80, 0, 10, 5), 609},
+		{"google ultra plugin", "google-ultra", "plugin:google-ultra",
+			UsageDetail{InputTokens: 200, ReasoningTokens: 500, TotalTokens: 700},
+			unclassifiedBreakdown(700), 0},
+
+		{"claude fully cached", "copilot", "CopilotExecutor",
+			UsageDetail{CacheReadTokens: 1000, CachedTokens: 1000, OutputTokens: 50, TotalTokens: 1050},
+			complete(0, 1000, 0, 50, 0), 1050},
+		{"claude fully cached without an executor", "copilot", "",
+			UsageDetail{CacheReadTokens: 1000, OutputTokens: 50, TotalTokens: 1050},
+			complete(0, 1000, 0, 50, 0), 1050},
+		{"claude fully cached without output", "copilot", "CopilotExecutor",
+			UsageDetail{CacheReadTokens: 1000, TotalTokens: 1000},
+			complete(0, 1000, 0, 0, 0), 300},
+		{"claude without output", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, CacheReadTokens: 40, TotalTokens: 140},
+			complete(100, 40, 0, 0, 0), 312},
+		{"claude cache TTL", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 10, CacheReadTokens: 1000, CacheCreationTokens: 300, OutputTokens: 50, TotalTokens: 1360,
+				CacheCreation5mTokens: count(100), CacheCreation1hTokens: count(200)},
+			withTTL, 2655},
+		{"claude output includes reasoning", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, CacheReadTokens: 40, OutputTokens: 50, ReasoningTokens: 20, TotalTokens: 190},
+			complete(100, 40, 0, 30, 20), 1062},
+		{"claude cache exceeding the input without a total", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 10, CacheReadTokens: 1000, OutputTokens: 50},
+			complete(10, 1000, 0, 50, 0), 1080},
+
+		{"openai cache and reasoning", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, CacheReadTokens: 40, OutputTokens: 50, ReasoningTokens: 20, TotalTokens: 150},
+			complete(60, 40, 0, 30, 20), 942},
+		{"openai cache matching aggregate", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 1000, CachedTokens: 500, CacheReadTokens: 500, OutputTokens: 200, TotalTokens: 1200},
+			complete(500, 500, 0, 200, 0), 4650},
+		{"openai cache creation", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, CacheCreationTokens: 40, OutputTokens: 50, TotalTokens: 150},
+			complete(60, 0, 40, 50, 0), 1080},
+		{"no cache or total", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, OutputTokens: 50, ReasoningTokens: 20},
+			complete(100, 0, 0, 30, 20), 1050},
+
+		{"ambiguous cache without a total", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, CacheReadTokens: 40, OutputTokens: 50},
+			unclassifiedBreakdown(150), 0},
+		{"cache without an input or total", "copilot", "CopilotExecutor",
+			UsageDetail{CacheReadTokens: 1000, OutputTokens: 50},
+			unclassifiedBreakdown(1050), 0},
+		{"cache without an input in the total", "copilot", "CopilotExecutor",
+			UsageDetail{CacheReadTokens: 1000, OutputTokens: 50, TotalTokens: 50},
+			unclassifiedBreakdown(50), 0},
+		{"only an aggregate cache", "copilot", "CopilotExecutor",
+			UsageDetail{CachedTokens: 13},
+			unclassifiedBreakdown(13), 0},
+		{"aggregate cache without an input", "copilot", "CopilotExecutor",
+			UsageDetail{CachedTokens: 1000, OutputTokens: 50, TotalTokens: 50},
+			unclassifiedBreakdown(50), 0},
+		{"aggregate cache with input and no breakdown", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 1000, CachedTokens: 500, OutputTokens: 200, TotalTokens: 1200},
+			unclassifiedBreakdown(1200), 0},
+		{"aggregate cache exceeding cache breakdown", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 1000, CachedTokens: 500, CacheReadTokens: 200, CacheCreationTokens: 100, OutputTokens: 200, TotalTokens: 1200},
+			unclassifiedBreakdown(1200), 0},
+		{"aggregate cache with input and no total", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 1000, CachedTokens: 500, OutputTokens: 200},
+			unclassifiedBreakdown(1200), 0},
+		{"overflowing cache sum", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, CacheReadTokens: math.MaxInt64, CacheCreationTokens: 1, OutputTokens: 50, TotalTokens: 200},
+			inconsistentBreakdown(200, 0), 0},
+		{"overflowing cache sum without total", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, CacheReadTokens: math.MaxInt64, CacheCreationTokens: 1, OutputTokens: 50},
+			inconsistentBreakdown(0, 0), 0},
+		{"overflowing input and output", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: math.MaxInt64, OutputTokens: 1},
+			inconsistentBreakdown(0, 0), 0},
+		{"negative reasoning with max output", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, OutputTokens: math.MaxInt64, ReasoningTokens: -1},
+			inconsistentBreakdown(0, 0), 0},
+		{"negative input", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: -1, OutputTokens: 50, TotalTokens: 49},
+			inconsistentBreakdown(49, 0), 0},
+		{"negative output", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, OutputTokens: -1, TotalTokens: 99},
+			inconsistentBreakdown(99, 0), 0},
+		{"negative cache read", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, CacheReadTokens: -1, OutputTokens: 50, TotalTokens: 150},
+			inconsistentBreakdown(150, 0), 0},
+		{"negative cache creation", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, CacheCreationTokens: -1, OutputTokens: 50, TotalTokens: 150},
+			inconsistentBreakdown(150, 0), 0},
+		{"negative aggregate cache", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, CachedTokens: -1, OutputTokens: 50, TotalTokens: 150},
+			inconsistentBreakdown(150, 0), 0},
+		{"negative total", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, OutputTokens: 50, TotalTokens: -1},
+			inconsistentBreakdown(0, 0), 0},
+		{"reasoning without an output", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, ReasoningTokens: 20, TotalTokens: 100},
+			unclassifiedBreakdown(100), 0},
+		{"reasoning added to the total", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, OutputTokens: 50, ReasoningTokens: 20, TotalTokens: 170},
+			unclassifiedBreakdown(170), 0},
+		{"contradictory total", "copilot", "CopilotExecutor",
+			UsageDetail{InputTokens: 100, CacheReadTokens: 40, OutputTokens: 50, TotalTokens: 175},
+			unclassifiedBreakdown(175), 0},
+		{"only a total", "copilot", "CopilotExecutor",
+			UsageDetail{TotalTokens: 120},
+			unclassifiedBreakdown(120), 0},
+
+		{"copilot plugin", "copilot", "plugin:copilot",
+			UsageDetail{CacheReadTokens: 1000, OutputTokens: 50, TotalTokens: 1050},
+			unclassifiedBreakdown(1050), 0},
+		{"unknown provider", "future-provider", "FutureExecutor",
+			UsageDetail{CacheReadTokens: 1000, OutputTokens: 50, TotalTokens: 1050},
+			unclassifiedBreakdown(1050), 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := usageBreakdown(UsageRecord{Provider: test.provider, ExecutorType: test.executor, Detail: test.detail})
+			if !reflect.DeepEqual(got, test.want) || !got.Valid() {
+				t.Fatalf("breakdown = %+v, want %+v", got, test.want)
+			}
+			if billable := test.want.Quality == billing.TokenAccountingComplete; got.Billable() != billable {
+				t.Fatalf("billable = %t, want %t", got.Billable(), billable)
+			}
+			if cost := billing.ComputeCost(price, got).Total * 1e6; math.Abs(cost-test.microCost) > 1e-6 {
+				t.Fatalf("cost = %v per million, want %v", cost, test.microCost)
+			}
+		})
 	}
 }
 
