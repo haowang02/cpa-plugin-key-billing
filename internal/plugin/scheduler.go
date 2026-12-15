@@ -1,7 +1,6 @@
 package plugin
 
 import (
-	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,7 +18,6 @@ import (
 
 const maxPoolsPerKey = 256
 const maxCredentialsPerPool = 1024
-const maxSessionBindings = 65536
 
 type subsetScheduleState struct {
 	LastUsed   time.Time
@@ -28,33 +26,26 @@ type subsetScheduleState struct {
 	Weights    map[string]int64
 }
 
-type sessionBindingKey struct{ Scope, Pool, Session string }
-type sessionBinding struct {
-	Key       sessionBindingKey
-	AuthID    string
-	ExpiresAt time.Time
-}
-
 type subsetScheduler struct {
-	mu              sync.Mutex
-	strategy        string
-	sessionAffinity bool
-	sessionTTL      time.Duration
-	keys            map[string]map[string]*subsetScheduleState
-	sessions        map[sessionBindingKey]*list.Element
-	sessionOrder    list.List
+	mu       sync.Mutex
+	strategy string
+	keys     map[string]map[string]*subsetScheduleState
+	sessions sessionBindings
 }
 
 func (s *subsetScheduler) configure(cfg billing.RoutingConfig, enabled bool) {
-	ttl, _ := time.ParseDuration(cfg.SessionAffinityTTL) // Configuration is validated before application.
+	var ttl time.Duration
+	if cfg.SessionAffinity {
+		ttl, _ = time.ParseDuration(cfg.SessionAffinityTTL) // Validated before configuration.
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if enabled && s.strategy == cfg.Strategy && s.sessionAffinity == cfg.SessionAffinity && s.sessionTTL == ttl {
+	if enabled && s.strategy == cfg.Strategy && s.sessions.ttl == ttl {
 		return
 	}
-	s.strategy, s.sessionAffinity, s.sessionTTL = cfg.Strategy, cfg.SessionAffinity, ttl
-	s.keys, s.sessions = nil, nil
-	s.sessionOrder.Init()
+	s.strategy = cfg.Strategy
+	s.keys = nil
+	s.sessions = sessionBindings{ttl: ttl}
 }
 
 func candidateWeight(candidate SchedulerAuthCandidate) int64 {
@@ -76,91 +67,48 @@ func routingPoolKey(provider, model string, routing billing.RouteRule) string {
 	return strings.ToLower(strings.TrimSpace(provider)) + "\x00" + billing.ModelWithoutThinkingSuffix(model) + "\x00" + hex.EncodeToString(sum[:])
 }
 
-// CPA supplies parent_session_id in the canonical session namespace. Never
-// match it against an execution or derived ID with the same raw value.
-func schedulerSessionIDs(metadata map[string]any) (session, parent string) {
-	if id := metadataString(metadata, "canonical_session_id"); id != "" {
-		session = "canonical_session_id\x00" + id
-		if parentID := metadataString(metadata, "parent_session_id"); parentID != "" && parentID != id {
-			parent = "canonical_session_id\x00" + parentID
-		}
-		return session, parent
-	}
-	for _, name := range []string{"execution_session_id", "derived_session_id"} {
-		if id := metadataString(metadata, name); id != "" {
-			return name + "\x00" + id, ""
-		}
-	}
-	return "", ""
-}
-
 func (s *subsetScheduler) pick(scope, pool string, metadata map[string]any, candidates []SchedulerAuthCandidate, now time.Time) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	eligible := make([]SchedulerAuthCandidate, 0, len(candidates))
+
+	key, preferred := s.sessions.lookup(scope, pool, metadata, now)
+	selected := s.selectCredential(scope, pool, preferred, candidates, now)
+	if key.Session != "" && selected != "" {
+		s.sessions.bind(key, selected, now)
+	}
+	return selected
+}
+
+func (s *subsetScheduler) selectCredential(scope, pool, preferred string, candidates []SchedulerAuthCandidate, now time.Time) string {
+	highest := make([]SchedulerAuthCandidate, 0, len(candidates))
+	priority := math.MinInt
 	for _, candidate := range candidates {
-		// Zero weights exclude credentials only in weighted mode, as in CPA.
-		if s.strategy != "weighted-round-robin" || candidateWeight(candidate) > 0 {
-			eligible = append(eligible, candidate)
+		if s.strategy == "weighted-round-robin" && candidateWeight(candidate) == 0 {
+			continue
 		}
-	}
-	if len(eligible) == 0 {
-		return ""
-	}
-	sort.Slice(eligible, func(i, j int) bool { return eligible[i].ID < eligible[j].ID })
-	// Expire idle bindings synchronously, with no background cleanup work.
-	for tail := s.sessionOrder.Back(); tail != nil; tail = s.sessionOrder.Back() {
-		if now.Before(tail.Value.(*sessionBinding).ExpiresAt) {
-			break
-		}
-		s.removeSession(tail)
-	}
-	session, parent := schedulerSessionIDs(metadata)
-	key := sessionBindingKey{scope, pool, session}
-	useSession := s.sessionAffinity && session != "" && len(session) <= 512
-	if useSession {
-		element := s.sessions[key]
-		inherit := element == nil && parent != ""
-		if inherit {
-			element = s.sessions[sessionBindingKey{scope, pool, parent}]
-		}
-		if element != nil {
-			binding := element.Value.(*sessionBinding)
-			for _, candidate := range eligible {
-				if candidate.ID != binding.AuthID || !now.Before(binding.ExpiresAt) {
-					continue
-				}
-				if inherit {
-					s.bindSession(key, binding.AuthID, now)
-				} else {
-					binding.ExpiresAt = now.Add(s.sessionTTL)
-					s.sessionOrder.MoveToFront(element)
-				}
-				if state := s.keys[scope][pool]; state != nil {
-					state.LastUsed = now
-				}
-				return binding.AuthID
+		// Affinity outranks priority and leaves rotation untouched.
+		if preferred != "" && candidate.ID == preferred {
+			if state := s.keys[scope][pool]; state != nil {
+				state.LastUsed = now
 			}
-			// A retry or cooldown on a child must not invalidate the parent.
-			if !inherit {
-				s.removeSession(element)
-			}
+			return preferred
 		}
-	}
-	// Existing usable bindings outrank priority. Priority applies to cold
-	// selections and failover, before the configured fallback strategy runs.
-	highestPriority := eligible[0].Priority
-	for _, candidate := range eligible {
-		if candidate.Priority > highestPriority {
-			highestPriority = candidate.Priority
+		if candidate.Priority > priority {
+			priority = candidate.Priority
+			highest = highest[:0]
 		}
-	}
-	highest := eligible[:0]
-	for _, candidate := range eligible {
-		if candidate.Priority == highestPriority {
+		if candidate.Priority == priority {
 			highest = append(highest, candidate)
 		}
 	}
+	if len(highest) == 0 {
+		return ""
+	}
+	sort.Slice(highest, func(i, j int) bool { return highest[i].ID < highest[j].ID })
+	return s.pool(scope, pool, now).pick(s.strategy, highest)
+}
+
+func (s *subsetScheduler) pool(scope, pool string, now time.Time) *subsetScheduleState {
 	if s.keys == nil {
 		s.keys = make(map[string]map[string]*subsetScheduleState)
 	}
@@ -184,21 +132,7 @@ func (s *subsetScheduler) pick(scope, pool string, metadata map[string]any, cand
 		pools[pool] = state
 	}
 	state.LastUsed = now
-	selected := state.pick(s.strategy, highest)
-	if useSession {
-		s.bindSession(key, selected, now)
-	}
-	return selected
-}
-
-func (s *subsetScheduler) bindSession(key sessionBindingKey, id string, now time.Time) {
-	if s.sessions == nil {
-		s.sessions = make(map[sessionBindingKey]*list.Element)
-	}
-	if len(s.sessions) >= maxSessionBindings {
-		s.removeSession(s.sessionOrder.Back())
-	}
-	s.sessions[key] = s.sessionOrder.PushFront(&sessionBinding{key, id, now.Add(s.sessionTTL)})
+	return state
 }
 
 func (state *subsetScheduleState) pick(strategy string, candidates []SchedulerAuthCandidate) string {
@@ -273,11 +207,6 @@ func schedulingScore(value, delta int64) int64 {
 	return value + delta
 }
 
-func (s *subsetScheduler) removeSession(element *list.Element) {
-	delete(s.sessions, element.Value.(*sessionBinding).Key)
-	s.sessionOrder.Remove(element)
-}
-
 func (s *subsetScheduler) prune(scopes map[string]struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -286,9 +215,9 @@ func (s *subsetScheduler) prune(scopes map[string]struct{}) {
 			delete(s.keys, scope)
 		}
 	}
-	for key, element := range s.sessions {
+	for key, element := range s.sessions.byKey {
 		if _, ok := scopes[key.Scope]; !ok {
-			s.removeSession(element)
+			s.sessions.remove(element)
 		}
 	}
 }
@@ -312,21 +241,21 @@ func (a *App) pickCredential(raw []byte) ([]byte, error) {
 	if !routing.RestrictsCredentials() {
 		return OKEnvelope(SchedulerPickResponse{Handled: false})
 	}
-	allowed := func(directory credentialDirectory) []SchedulerAuthCandidate {
-		return slices.DeleteFunc(slices.Clone(req.Candidates), func(candidate SchedulerAuthCandidate) bool {
-			return !directory.allows(candidate.ID, routing)
-		})
-	}
 	ids := make([]string, len(req.Candidates))
 	for i, candidate := range req.Candidates {
 		ids[i] = candidate.ID
 	}
-	directory, err := a.routingDirectory(func(directory credentialDirectory) bool { return len(allowed(directory)) > 0 }, ids...)
+	directory, err := a.routingDirectory(func(directory credentialDirectory) bool {
+		return slices.ContainsFunc(ids, func(id string) bool { return directory.allows(id, routing) })
+	}, ids...)
 	if err != nil {
 		return nil, fmt.Errorf("Read upstream credentials: %w", err)
 	}
+	allowed := slices.DeleteFunc(req.Candidates, func(candidate SchedulerAuthCandidate) bool {
+		return !directory.allows(candidate.ID, routing)
+	})
 	pool := routingPoolKey(req.Provider, req.Model, routing)
-	if id := a.scheduler.pick(scope, pool, req.Options.Metadata, allowed(directory), a.store.Now()); id != "" {
+	if id := a.scheduler.pick(scope, pool, req.Options.Metadata, allowed, a.store.Now()); id != "" {
 		return OKEnvelope(SchedulerPickResponse{AuthID: id, Handled: true})
 	}
 	shortfall := routeUnavailable

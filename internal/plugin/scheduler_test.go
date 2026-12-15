@@ -359,108 +359,42 @@ func TestRoutePriorityIssue25(t *testing.T) {
 func TestSchedulerSessionAffinity(t *testing.T) {
 	var scheduler subsetScheduler
 	scheduler.configure(billing.RoutingConfig{Strategy: "round-robin", SessionAffinity: true, SessionAffinityTTL: "10s"}, true)
-	a := SchedulerAuthCandidate{ID: "a", Priority: 10}
-	b := SchedulerAuthCandidate{ID: "b", Priority: 0}
-	equal := []SchedulerAuthCandidate{a, {ID: "b", Priority: 10}}
+	both := []SchedulerAuthCandidate{{ID: "a"}, {ID: "b"}}
+	preferB := []SchedulerAuthCandidate{{ID: "a"}, {ID: "b", Priority: 10}}
 	now := time.Now()
-	for _, tc := range []struct {
-		name, scope, pool, session string
-		candidates                 []SchedulerAuthCandidate
-		seconds                    int
-		want                       string
+	for _, step := range []struct {
+		name, scope, pool, session, parent string
+		candidates                         []SchedulerAuthCandidate
+		seconds                            int
+		want                               string
 	}{
-		{"cold low priority", "key-a", "pool", "session", []SchedulerAuthCandidate{b}, 0, "b"},
-		{"binding survives higher priority recovery", "key-a", "pool", "session", []SchedulerAuthCandidate{a, b}, 1, "b"},
-		{"new session uses highest priority", "key-a", "pool", "new", []SchedulerAuthCandidate{a, b}, 2, "a"},
-		{"failover", "key-a", "pool", "session", []SchedulerAuthCandidate{a}, 3, "a"},
-		{"new binding retained", "key-a", "pool", "session", []SchedulerAuthCandidate{a, b}, 4, "a"},
-		{"caller isolation", "key-b", "pool", "session", equal, 5, "a"},
-		{"route isolation", "key-a", "another-pool", "session", equal, 5, "a"},
-		{"ttl bind", "key-a", "ttl", "session", equal, 10, "a"},
-		{"missing session rotates normally", "key-a", "ttl", "", equal, 15, "b"},
-		{"ttl refreshed on hit", "key-a", "ttl", "session", equal, 19, "a"},
-		{"anonymous rotation advances", "key-a", "ttl", "", equal, 20, "a"},
-		{"binding outlives original expiry", "key-a", "ttl", "session", equal, 21, "a"},
-		{"idle expiry reselects", "key-a", "ttl", "session", equal, 32, "b"},
+		{"bind parent", "key", "pool", "parent", "", both, 0, "a"},
+		{"inherit before priority", "key", "pool", "fork", "parent", preferB, 1, "a"},
+		{"keep child without parent metadata", "key", "pool", "fork", "", both, 2, "a"},
+		{"inheritance preserves rotation", "key", "pool", "", "", both, 3, "b"},
+		{"child fails over", "key", "pool", "fork", "parent", both[1:], 4, "b"},
+		{"child binding wins after recovery", "key", "pool", "fork", "parent", both, 5, "b"},
+		{"bound child fails over by priority", "key", "pool", "fork", "parent", []SchedulerAuthCandidate{{ID: "a"}, {ID: "c", Priority: 10}}, 6, "c"},
+		{"new child skips unavailable parent", "key", "pool", "agent", "parent", both[1:], 6, "b"},
+		{"parent still bound", "key", "pool", "parent", "", preferB, 7, "a"},
+		{"caller isolation", "other", "pool", "child", "parent", preferB, 8, "b"},
+		{"route isolation", "key", "other", "child", "parent", preferB, 9, "b"},
+		{"parent refreshed on own hit", "key", "pool", "child", "parent", preferB, 16, "a"},
+		{"inheritance did not refresh parent", "key", "pool", "sibling", "parent", preferB, 17, "b"},
+		{"child outlives parent", "key", "pool", "child", "", preferB, 18, "a"},
+		{"idle child expires", "key", "pool", "child", "", preferB, 28, "b"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			metadata := map[string]any{"canonical_session_id": tc.session}
-			if got := scheduler.pick(tc.scope, tc.pool, metadata, tc.candidates, now.Add(time.Duration(tc.seconds)*time.Second)); got != tc.want {
-				t.Fatalf("picked %q, want %q", got, tc.want)
-			}
-		})
-	}
-	scheduler.pick("key-b", "pool", map[string]any{"canonical_session_id": "session"}, equal, now.Add(33*time.Second))
-	scheduler.prune(map[string]struct{}{"key-a": {}})
-	for key := range scheduler.sessions {
-		if key.Scope != "key-a" {
-			t.Fatal("removed caller retained a session binding")
+		metadata := map[string]any{"canonical_session_id": step.session, "parent_session_id": step.parent}
+		got := scheduler.pick(step.scope, step.pool, metadata, step.candidates, now.Add(time.Duration(step.seconds)*time.Second))
+		if got != step.want {
+			t.Fatalf("%s: picked %q, want %q", step.name, got, step.want)
 		}
 	}
-}
-
-func TestSchedulerParentSessionAffinity(t *testing.T) {
-	app, scope := configuredRoutingApp(t, billing.RouteRule{
-		CredentialIDs: []string{billing.CredentialFingerprint("a"), billing.CredentialFingerprint("b")},
-	})
-	app.SetHostCaller(routingTestHost("a", "b"))
-	app.scheduler.configure(billing.RoutingConfig{Strategy: "round-robin", SessionAffinity: true, SessionAffinityTTL: "1h"}, true)
-	both := []SchedulerAuthCandidate{{ID: "a"}, {ID: "b"}}
-	for _, tc := range []struct {
-		name, session, parent string
-		candidates            []SchedulerAuthCandidate
-		want                  string
-	}{
-		{"bind parent", "parent", "", both, "a"},
-		{"fork inherits", "fork", "parent", both, "a"},
-		{"fork stays bound without parent metadata", "fork", "", both, "a"},
-		{"subagent inherits", "agent", "parent", both, "a"},
-		{"inheritance preserves rotation", "other", "", both, "b"},
-		{"child fails over", "fork", "parent", both[1:], "b"},
-		{"child binding wins after recovery", "fork", "parent", both, "b"},
-		{"parent stays independent", "parent", "", both, "a"},
-		{"new child cannot use unavailable parent", "another", "parent", both[1:], "b"},
-		{"unavailable parent was not evicted", "parent", "", []SchedulerAuthCandidate{{ID: "a"}, {ID: "b", Priority: 10}}, "a"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			req := schedulerRequest(scope, tc.candidates...)
-			req.Options.Metadata["canonical_session_id"] = tc.session
-			if tc.parent != "" {
-				req.Options.Metadata["parent_session_id"] = tc.parent
-			}
-			raw, err := app.HandleMethod(MethodSchedulerPick, mustMarshal(t, req))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var result SchedulerPickResponse
-			decodeResult(t, raw, &result)
-			if !result.Handled || result.AuthID != tc.want {
-				t.Fatalf("picked %q, want %q", result.AuthID, tc.want)
-			}
-		})
-	}
-}
-
-func TestSchedulerParentBindingScopeAndExpiry(t *testing.T) {
-	var scheduler subsetScheduler
-	scheduler.configure(billing.RoutingConfig{Strategy: "round-robin", SessionAffinity: true, SessionAffinityTTL: "10s"}, true)
-	now := time.Now()
-	candidates := []SchedulerAuthCandidate{{ID: "a"}, {ID: "b", Priority: 1}}
-	scheduler.pick("key", "pool", map[string]any{"canonical_session_id": "parent"}, candidates[:1], now)
-	for _, tc := range []struct {
-		scope, pool, child string
-		seconds            int
-		want               string
-	}{
-		{"other", "pool", "child", 1, "b"},
-		{"key", "other", "child", 2, "b"},
-		{"key", "pool", "child", 9, "a"},
-		{"key", "pool", "sibling", 10, "b"}, // Inheriting did not extend the parent's TTL.
-		{"key", "pool", "child", 11, "a"},   // The child's own binding is still live.
-	} {
-		metadata := map[string]any{"canonical_session_id": tc.child, "parent_session_id": "parent"}
-		if got := scheduler.pick(tc.scope, tc.pool, metadata, candidates, now.Add(time.Duration(tc.seconds)*time.Second)); got != tc.want {
-			t.Fatalf("%+v: picked %q", tc, got)
+	scheduler.pick("other", "pool", map[string]any{"canonical_session_id": "session"}, both, now.Add(29*time.Second))
+	scheduler.prune(map[string]struct{}{"key": {}})
+	for key := range scheduler.sessions.byKey {
+		if key.Scope != "key" {
+			t.Fatal("removed caller retained a session binding")
 		}
 	}
 }
@@ -504,7 +438,7 @@ func TestSchedulerConfigurationUpdatesAndSessionMetadata(t *testing.T) {
 	if err := reconfigure("rr", "60m", true); err != nil {
 		t.Fatal(err)
 	}
-	if len(app.scheduler.sessions) != 1 {
+	if len(app.scheduler.sessions.byKey) != 1 {
 		t.Fatal("equivalent reconfiguration lost session state")
 	}
 	if err := reconfigure("invalid", "1h", true); err == nil {
@@ -517,10 +451,13 @@ func TestSchedulerConfigurationUpdatesAndSessionMetadata(t *testing.T) {
 		metadata map[string]any
 		want     string
 	}{
-		{map[string]any{"derived_session_id": "session"}, "b"},
+		{map[string]any{"canonical_session_id": "fork", "parent_session_id": "session"}, "a"},
+		{map[string]any{"derived_session_id": "session", "parent_session_id": "fork"}, "b"},
 		{map[string]any{"execution_session_id": "session", "derived_session_id": "session"}, "a"},
 		{map[string]any{"canonical_session_id": "session", "execution_session_id": "other"}, "a"},
 		{map[string]any{"canonical_session_id": false, "derived_session_id": "session"}, "b"},
+		{map[string]any{"canonical_session_id": "child", "parent_session_id": "session"}, "a"},
+		{map[string]any{"parent_session_id": "session"}, "b"},
 	} {
 		req.Options.Metadata = tc.metadata
 		req.Options.Metadata[MetadataCallerScope] = caller
@@ -547,7 +484,7 @@ func TestSchedulerConfigurationUpdatesAndSessionMetadata(t *testing.T) {
 	if err := reconfigure("round-robin", "1h", false); err != nil {
 		t.Fatal(err)
 	}
-	if len(app.scheduler.sessions) != 0 {
+	if len(app.scheduler.sessions.byKey) != 0 {
 		t.Fatal("disabling affinity retained bindings")
 	}
 	if pick() != "a" || pick() != "b" {
