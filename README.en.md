@@ -110,8 +110,6 @@ Routing rules limit which models and upstream credentials an API key can use. Se
 
 For each key, model rules and credential rules are merged independently. Each effective allowlist is the union of the applicable allowlists. An empty allowlist imposes no restriction, and denylists take precedence.
 
-To use session affinity on credential-restricted routes, enable `routing.session-affinity` in the plugin's own configuration. When CPA supplies `parent_session_id`, a new child session (such as a Codex fork or subagent) prefers the parent's credential if it is still eligible for the same key and scheduling pool. The child gets its own binding, so its failover leaves the parent's binding intact.
-
 ```mermaid
 ---
 config:
@@ -139,6 +137,7 @@ flowchart TB
 ```
 
 - A disabled credential serves no models. A credential in cooldown still counts as serving its models, so the request gets a 503.
+- For keys with upstream credential restrictions, turn on `routing.session-affinity` in the plugin settings to let Codex forks and subagents reuse the parent session's credential when available. Each session can switch credentials independently.
 - `/v1/models` lists only the models the key can call. The CPAMC and CPAMP management panels still see the full list.
 - Credential rules apply only to credentials loaded by the current CPA instance. In CPA Home mode, the plugin cannot see the credentials distributed by Home and rejects keys with credential rules.
 

@@ -110,8 +110,6 @@ http(s)://<CLIProxyAPI 地址>/v0/resource/plugins/cpa-key-billing/ui
 
 同一 Key 的模型和凭证规则分别合并生效。白名单取并集，为空时不限，黑名单优先。
 
-限制凭证时，插件独立调度。如需会话粘性，请在插件配置中开启 `routing.session-affinity`。当 CPA 提供 `parent_session_id` 时，新子会话（如 Codex Fork 和子 Agent）会优先复用同一 Key、同一调度池中仍可用的父凭证。父子会话独立绑定，子会话切换凭证不会改写父绑定。
-
 ```mermaid
 ---
 config:
@@ -139,6 +137,7 @@ flowchart TB
 ```
 
 - 禁用的凭证不提供任何模型；冷却中的凭证仍视为提供，此时返回 503。
+- 限制上游凭证时，可在插件配置中开启 `routing.session-affinity`。Codex Fork 和子 Agent 会优先沿用父会话的可用凭证，之后可独立切换。
 - `/v1/models` 只列出该 Key 能调用的模型，CPAMC 和 CPAMP 管理面板仍显示完整列表。
 - 凭证规则仅限本实例加载的凭证。CPA Home 下发的凭证不可见，故拒绝带凭证规则的 Key。
 
