@@ -388,7 +388,8 @@ function queueAdminData(group, operation) {
 }
 
 async function readAdminConfiguration(read) {
-  const configuredKeys = fetchConfiguredAPIKeys();
+  const keysHidden = await hostHidesAPIKeys();
+  const configuredKeys = keysHidden ? null : fetchConfiguredAPIKeys();
   const errors = [];
   const sync = async (label, operation) => {
     try { await operation(); } catch (error) {
@@ -397,12 +398,16 @@ async function readAdminConfiguration(read) {
     }
   };
   const synced = settleLoads([
-    sync("API Key", async () => plugin("POST", "/keys/sync", { keys: await configuredKeys, allow_empty: true }, { command: true })),
+    // Syncing a hidden list would mark every API key as deleted.
+    !keysHidden &&
+      sync("API Key", async () => plugin("POST", "/keys/sync", { keys: await configuredKeys, allow_empty: true }, { command: true })),
     sync(m("ui.credentials"), syncConfiguredProviders)
   ]);
   await settleLoads([
     read("plans", () => fetchAdminCollection("plans")),
-    read("models", async () => fetchModels(false, (await configuredKeys).find((key) => key.trim())?.trim() || "")),
+    read("models", async () =>
+      keysHidden ? fetchServedModels() : fetchModels(false, (await configuredKeys).find((key) => key.trim())?.trim() || "")
+    ),
     synced.then(() => settleLoads(["keys", "routes", "credentials"].map((name) => read(name, () => fetchAdminCollection(name)))))
   ]);
   return errors;
@@ -487,6 +492,7 @@ async function fetchModelPrices(models, account) {
 }
 
 async function fetchConfiguredAPIKeys() {
+  if (await hostHidesAPIKeys()) throw new UIError(m("ui.this_panel_does_not_share_api_keys"));
   const { payload } = await readManagement("config/access/api-keys", () => readLegacyList("api-keys"), { unset: [] });
   if (!requireArray(payload, "API Key").every((key) => typeof key === "string"))
     throw new UIError(m("ui.invalid_response_for_value", { v0: "API Key" }));
@@ -497,8 +503,14 @@ async function fetchConfiguredAPIKeys() {
 async function fetchModels(account, key) {
   const headers = account ? {} : { "X-CPA-Key-Billing-Models": "all" };
   const result = await api("GET", "/v1/models", null, { key, headers, auxiliaryCredential: !account });
-  const rows = result.data;
-  const models = [...new Set(rows.map((row) => row.id))].sort(compareModelId);
+  return modelCatalog(account, result.data.map((row) => row.id));
+}
+
+// Without a client API key, /v1/models is out of reach, so the plugin lists what the loaded credentials serve.
+async function fetchServedModels() { return modelCatalog(false, (await plugin("GET", "/models")).models); }
+
+function modelCatalog(account, ids) {
+  const models = [...new Set(ids)].sort(compareModelId);
   const previous = resources[account ? "account" : "admin"].models.value;
   // Keep the previous array when the IDs are unchanged, even if reordered.
   return previous?.length === models.length && previous.every((model, index) => model === models[index]) ? previous : models;

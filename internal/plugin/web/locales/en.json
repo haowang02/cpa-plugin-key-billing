@@ -269,6 +269,7 @@
   "ui.updating_value_value": "Updating {v0} / {v1}",
   "ui.unassigned": "Unassigned",
   "ui.copy_failed_check_clipboard_permissions": "Copy failed. Check clipboard permissions.",
+  "ui.this_panel_does_not_share_api_keys": "This panel does not share API keys with plugins. Open the plugin page from CPA's own address.",
   "ui.this_api_key_no_longer_exists_refresh_the_list": "This API key no longer exists. Refresh the list.",
   "ui.copied": "Copied",
   "ui.copy_api_key": "Copy API key",

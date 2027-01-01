@@ -26,10 +26,11 @@ function pluginResponse({ method, path }, files) {
   if (!path.startsWith(PLUGIN)) return null;
   if (method === "GET" && path.startsWith(PLUGIN + "/ai-providers?")) return { body: { providers: [] } };
   if (method === "GET" && path.startsWith(PLUGIN + "/auth-files?")) return typeof files === "function" ? files(path) : { body: { files } };
+  if (path === PLUGIN + "/models") return { body: { models: ["b", "a", "a"] } };
   return { body: {} };
 }
 
-function openPage(respond, { role = "admin", files = [] } = {}) {
+function openPage(respond, { role = "admin", files = [], panel } = {}) {
   const requests = [];
   const element = { addEventListener() {}, replaceChildren() {}, classList: { toggle() {} } };
   const noop = () => {};
@@ -40,7 +41,7 @@ function openPage(respond, { role = "admin", files = [] } = {}) {
       initialize: noop, setText: noop, setAttribute: noop
     }
   };
-  window.parent = window;
+  window.parent = panel ? { __CPAMP_PLUGIN_HOST__: panel } : window;
   const page = vm.createContext({
     window, crypto, TextEncoder, TextDecoder, URL, URLSearchParams, AbortController, setTimeout, clearTimeout,
     document: { body: element, getElementById: () => element },
@@ -646,4 +647,45 @@ test("the account view never reads management routes", async () => {
   assert.deepEqual(weightsOf(await page.readAuthFiles(true)), [0, null]);
   assert.ok(requests.length === 2 && requests.every(({ path }) => path.startsWith("/v0/resource/plugins/cpa-key-billing/")));
   assert.equal(requests[1].path, "/v0/resource/plugins/cpa-key-billing/auth-files?from=a&to=b");
+});
+
+// CPAMP v2 forwards management calls only under its own base and lists no client API keys.
+function cpampPanel(mode, base, pendingReads = 0) {
+  return { getBridgeContext: () => pendingReads-- > 0 ? null : { version: 1, mode, managementBase: base + "/v8/management" } };
+}
+
+async function readConfiguration(page) {
+  page.evaluate("globalThis.loaded = []");
+  const errors = await page.evaluate("readAdminConfiguration(async (name, read) => { loaded.push([name, await read()]); })");
+  return { errors: plain(errors), loaded: Object.fromEntries(plain(page.evaluate("loaded"))) };
+}
+
+test("CPAMP v2 reads configuration under its own base and never syncs the hidden API keys", async () => {
+  const base = "/panel/api/v2/cpamp";
+  const host = v8Host({ claude: [otherGroup()] });
+  const page = openPage((request) => {
+    if (!request.path.startsWith(base)) return null;
+    const path = request.path.slice(base.length);
+    return path === CLIENT_KEYS ? { body: [] } : host.respond({ ...request, path });
+  }, { panel: cpampPanel("full-web", base, 2) });
+
+  const { errors, loaded } = await readConfiguration(page);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(loaded.models, ["a", "b"]);
+  assert.equal(page.sent("POST", PLUGIN + "/keys/sync").length, 0);
+  assert.equal(page.sent("POST", PLUGIN + "/credentials/sync").at(-1).body.credentials.length, 1);
+  assert.deepEqual(page.requests.filter(({ path }) => !path.startsWith(PLUGIN) && !path.startsWith(base)), []);
+  await assert.rejects(page.evaluate("fetchConfiguredAPIKeys()"), /ui.this_panel_does_not_share_api_keys/);
+});
+
+test("a panel connected to CPA under a path prefix still syncs API keys", async () => {
+  const page = openPage(({ method, path }) => {
+    if (path === "/v1/models") return { body: { data: [{ id: "a" }] } };
+    if (method !== "GET" || !path.startsWith("/api/")) return null;
+    return { body: path === "/api" + CLIENT_KEYS ? ["dummy-client-key"] : {} };
+  }, { panel: cpampPanel("panel-lite", "/api") });
+  const { errors, loaded } = await readConfiguration(page);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(loaded.models, ["a"]);
+  assert.deepEqual(page.sent("POST", PLUGIN + "/keys/sync")[0].body, { keys: ["dummy-client-key"], allow_empty: true });
 });

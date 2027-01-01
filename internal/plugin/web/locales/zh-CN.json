@@ -269,6 +269,7 @@
   "ui.updating_value_value": "更新中 {v0} / {v1}",
   "ui.unassigned": "未归属",
   "ui.copy_failed_check_clipboard_permissions": "复制失败，请检查剪贴板权限",
+  "ui.this_panel_does_not_share_api_keys": "当前面板不向插件提供 API Key，请通过 CPA 自身地址打开插件页面",
   "ui.this_api_key_no_longer_exists_refresh_the_list": "API Key 已不存在，请刷新列表",
   "ui.copied": "已复制",
   "ui.copy_api_key": "复制 API Key",

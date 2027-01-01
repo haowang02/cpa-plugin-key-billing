@@ -19,6 +19,7 @@ const (
 const (
 	routeKeys                   = "/keys"
 	routeCredentials            = "/credentials"
+	routeModels                 = "/models"
 	routeProfile                = "/profile"
 	routeSubscription           = "/subscription"
 	routeRouting                = "/routing"
@@ -72,6 +73,7 @@ var managementEndpoints = []managementEndpoint{
 		return JSONResponse(http.StatusOK, map[string]any{"routes": a.routeRows()})
 	}},
 	{http.MethodGet, routeCredentials, "View routing credential options", (*App).listCredentials},
+	{http.MethodGet, routeModels, "View the models served by loaded credentials", (*App).listServedModels},
 	{http.MethodGet, routeCurrency, "View the exchange rate", func(a *App, req ManagementRequest) ManagementResponse { return a.currency(req, viewAccess{}) }},
 	{http.MethodGet, routePrices, "View model pricing", func(a *App, req ManagementRequest) ManagementResponse { return a.listPrices(req, viewAccess{}) }},
 	{http.MethodGet, routeReferencePrices, "Search model reference prices", (*App).searchReferencePrices},
