@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -152,6 +153,20 @@ func credentialLabels(views map[string]credentialView, refs []string) map[string
 		}
 	}
 	return labels
+}
+
+// listServedModels stands in for /v1/models when the page has no client API key to read it with.
+func (a *App) listServedModels(_ ManagementRequest) ManagementResponse {
+	credentials, err := a.hostCredentials()
+	if err != nil {
+		return jsonMessageError(http.StatusBadGateway, "host_unavailable", messages.FromError(err))
+	}
+	models := []string{}
+	for _, credential := range credentials {
+		models = append(models, credential.Models...)
+	}
+	slices.Sort(models)
+	return JSONResponse(http.StatusOK, map[string]any{"models": slices.Compact(models)})
 }
 
 func (a *App) listCredentials(_ ManagementRequest) ManagementResponse {

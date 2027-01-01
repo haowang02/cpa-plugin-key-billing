@@ -136,6 +136,31 @@ async function recalledCredential(role, includeSession = false) {
   } catch (_) { return ""; }
 }
 
+// CPAMP v2 keeps CPA's management routes under its own base and publishes that base through Plugin Host Bridge v1.
+async function hostBridge() {
+  for (let attempt = 0; embedded; attempt++) {
+    let host, bridge;
+    try {
+      host = window.parent.__CPAMP_PLUGIN_HOST__;
+      bridge = host?.getBridgeContext(window);
+    } catch (_) {}
+    // The panel may register this page a moment after it starts running.
+    if (bridge || !host || attempt >= 20) return bridge || null;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  return null;
+}
+
+// The bridge forwards the plugin's own routes by their original path.
+async function hostPath(path) {
+  if (!/^\/v[08]\/management\//.test(path) || path.startsWith(PLUGIN_BASE + "/")) return path;
+  const base = (await hostBridge())?.managementBase;
+  return typeof base === "string" && base.endsWith("/v8/management") ? base.slice(0, -"/v8/management".length) + path : path;
+}
+
+// CPAMP v2 answers the client API key list with an empty array instead of the keys.
+async function hostHidesAPIKeys() { return (await hostBridge())?.mode === "full-web"; }
+
 class AuthError extends UIError {}
 class StaleRequestError extends Error {}
 
@@ -153,7 +178,7 @@ async function api(method, path, body, opts) {
   }
   let resp, text;
   try {
-    resp = await fetch(location.origin + path, init);
+    resp = await fetch(location.origin + (await hostPath(path)), init);
     text = await resp.text();
     if (generation !== sessionGeneration) throw new StaleRequestError();
   } catch (error) {

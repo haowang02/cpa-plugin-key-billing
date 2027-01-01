@@ -161,7 +161,7 @@ func TestManagementRegistrationExposesOnlyCurrentEndpoints(t *testing.T) {
 	registration := managementRegistration()
 	wantRoutes := map[string]bool{}
 	for _, value := range []string{
-		"GET /keys", "GET /plans", "GET /routes", "GET /credentials", "GET /currency", "GET /prices", "GET /prices/reference",
+		"GET /keys", "GET /plans", "GET /routes", "GET /credentials", "GET /models", "GET /currency", "GET /prices", "GET /prices/reference",
 		"POST /prices/reference/refresh", "PUT /prices", "DELETE /prices", "GET /prices/reference/status",
 		"POST /plans", "PATCH /plans", "DELETE /plans", "POST /plans/reset",
 		"POST /routes", "PATCH /routes", "DELETE /routes", "PUT /keys/routes",

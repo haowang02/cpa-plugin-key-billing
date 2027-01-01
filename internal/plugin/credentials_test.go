@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -29,5 +30,15 @@ func TestAuthFileCredentialDisplayNameFollowsCPAMC(t *testing.T) {
 		if got := credentialDisplayName(test.file, billing.CredentialSourceAuthFiles, "codex", billing.CredentialFingerprint("id")); got != test.want {
 			t.Fatalf("name = %q, want %q", got, test.want)
 		}
+	}
+}
+
+func TestServedModelsMergesEveryCredential(t *testing.T) {
+	app := newTestApp(t)
+	app.hostCaller = func(string, any) (json.RawMessage, error) {
+		return json.RawMessage(`{"credentials":[{"id":"a","models":["gpt-5.5","team/Model"]},{"id":"b","models":["gpt-5.5"]},{"id":"c"}]}`), nil
+	}
+	if got := string(app.listServedModels(ManagementRequest{}).Body); got != `{"models":["gpt-5.5","team/Model"]}` {
+		t.Fatalf("models = %s", got)
 	}
 }
